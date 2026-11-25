@@ -41,9 +41,13 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
     public var lastError: String?
     public var latestTelemetry: BatteryTelemetrySnapshot?
     public var smcCapabilities: SMCCapabilities
+    public var fanControl: CoolChargeFanConfig
+    public var fanOverrideActive: Bool
+    public var lowPowerPolicy: LowPowerModePolicy
+    public var lowPowerModeActive: Bool
 
     public init(
-        daemonVersion: String = "1.0.0",
+        daemonVersion: String = "2.0.0",
         isRunningAsRoot: Bool = false,
         isConnectedToHardware: Bool = false,
         uptimeSeconds: TimeInterval = 0,
@@ -53,7 +57,11 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         lastHardwareAction: String = "Initialized",
         lastError: String? = nil,
         latestTelemetry: BatteryTelemetrySnapshot? = nil,
-        smcCapabilities: SMCCapabilities = .init()
+        smcCapabilities: SMCCapabilities = .init(),
+        fanControl: CoolChargeFanConfig = .init(),
+        fanOverrideActive: Bool = false,
+        lowPowerPolicy: LowPowerModePolicy = .init(),
+        lowPowerModeActive: Bool = false
     ) {
         self.daemonVersion = daemonVersion
         self.isRunningAsRoot = isRunningAsRoot
@@ -66,6 +74,36 @@ public struct DaemonStatus: Codable, Sendable, Equatable {
         self.lastError = lastError
         self.latestTelemetry = latestTelemetry
         self.smcCapabilities = smcCapabilities
+        self.fanControl = fanControl
+        self.fanOverrideActive = fanOverrideActive
+        self.lowPowerPolicy = lowPowerPolicy
+        self.lowPowerModeActive = lowPowerModeActive
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case daemonVersion, isRunningAsRoot, isConnectedToHardware, uptimeSeconds
+        case controlState, activePolicy, calibration, lastHardwareAction, lastError
+        case latestTelemetry, smcCapabilities
+        case fanControl, fanOverrideActive, lowPowerPolicy, lowPowerModeActive
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.daemonVersion = try c.decodeIfPresent(String.self, forKey: .daemonVersion) ?? "2.0.0"
+        self.isRunningAsRoot = try c.decodeIfPresent(Bool.self, forKey: .isRunningAsRoot) ?? false
+        self.isConnectedToHardware = try c.decodeIfPresent(Bool.self, forKey: .isConnectedToHardware) ?? false
+        self.uptimeSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .uptimeSeconds) ?? 0
+        self.controlState = try c.decodeIfPresent(DaemonControlState.self, forKey: .controlState) ?? .monitoringOnly
+        self.activePolicy = try c.decodeIfPresent(ChargePolicy.self, forKey: .activePolicy) ?? .init()
+        self.calibration = try c.decodeIfPresent(CalibrationState.self, forKey: .calibration) ?? .init()
+        self.lastHardwareAction = try c.decodeIfPresent(String.self, forKey: .lastHardwareAction) ?? "Initialized"
+        self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        self.latestTelemetry = try c.decodeIfPresent(BatteryTelemetrySnapshot.self, forKey: .latestTelemetry)
+        self.smcCapabilities = try c.decodeIfPresent(SMCCapabilities.self, forKey: .smcCapabilities) ?? .init()
+        self.fanControl = try c.decodeIfPresent(CoolChargeFanConfig.self, forKey: .fanControl) ?? .init()
+        self.fanOverrideActive = try c.decodeIfPresent(Bool.self, forKey: .fanOverrideActive) ?? false
+        self.lowPowerPolicy = try c.decodeIfPresent(LowPowerModePolicy.self, forKey: .lowPowerPolicy) ?? .init()
+        self.lowPowerModeActive = try c.decodeIfPresent(Bool.self, forKey: .lowPowerModeActive) ?? false
     }
 }
 
@@ -85,6 +123,8 @@ public enum DaemonCommand: Codable, Sendable {
     case startCalibration(lowTargetPercent: Int, holdMinutesAtFull: Int, restMinutesAtLow: Int)
     case cancelCalibration
     case restoreDefaults
+    case setFanControl(CoolChargeFanConfig)
+    case setLowPowerPolicy(LowPowerModePolicy)
 }
 
 public struct DaemonResponse: Codable, Sendable {

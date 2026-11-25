@@ -102,4 +102,29 @@ bool bb_native_limit_write_exact(int limit, char *err, size_t errLen);
 size_t bb_proc_sample_all(BBProcUsageSample **outSamples);
 void bb_proc_free_samples(BBProcUsageSample *samples);
 
+// MARK: IOReport Energy Model dynamic reader (/usr/lib/libIOReport.dylib)
+
+typedef struct BBIOReportSession *BBIOReportSessionRef;
+
+typedef struct {
+    bool valid;
+    double elapsedSeconds;
+    double cpuWatts;
+    double gpuWatts;
+    double aneWatts;
+    double dramWatts;
+    double dispWatts;
+    bool hasLiveCPU;
+    bool hasLiveGPU;
+    bool hasLiveANE;
+    bool hasLiveDRAM;
+    double cumulativeCpuRatio;
+    double cumulativeDramRatio;
+    double cumulativeAneRatio;
+} BBIOReportEnergySample;
+
+BBIOReportSessionRef bb_ioreport_create(void);
+void bb_ioreport_destroy(BBIOReportSessionRef session);
+bool bb_ioreport_sample_delta(BBIOReportSessionRef session, uint32_t minColdWaitMs, BBIOReportEnergySample *out);
+
 #endif

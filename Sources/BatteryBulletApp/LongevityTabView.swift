@@ -3,7 +3,7 @@ import Charts
 import BatteryBulletCore
 
 /// Dashboard Tab 4: Longevity Score & Grade, Capacity Bars, Swift Charts Health/Thermal Trend,
-/// Stress Audit, Cycle-to-80% Projection, Recommendations, Calibration History & CSV/JSON Export
+/// Pack DC Internal Resistance (mΩ), Stress Audit, Cycle-to-80% Projection, Recommendations & Export
 public struct LongevityTabView: View {
     @ObservedObject public var vm: BatteryBulletViewModel
 
@@ -23,7 +23,7 @@ public struct LongevityTabView: View {
     public var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                // Top Row: Hero Longevity Score & Grade + Capacity Breakdown
+                // 1. Hero Longevity Score & Grade + Capacity Breakdown
                 HStack(alignment: .top, spacing: 14) {
                     longevityScoreHeroCard
                         .frame(width: 310)
@@ -32,28 +32,31 @@ public struct LongevityTabView: View {
                         .frame(maxWidth: .infinity)
                 }
 
-                // Health & Thermal Trend Chart (Swift Charts)
+                // 2. Health & Thermal Trend Chart (Swift Charts)
                 healthAndThermalTrendCard
 
-                // Stress Audit + Cycle-to-80% Projection
+                // 3. Pack DC Internal Resistance (mΩ) + Cycle-to-80% Projection
                 HStack(alignment: .top, spacing: 14) {
-                    stressAuditCard
+                    internalResistanceCard
                         .frame(maxWidth: .infinity)
 
                     cycleProjectionCard
                         .frame(width: 330)
                 }
 
-                // Recommendations + Calibration History & Export
+                // 4. Stress Audit + Calibration History & Export
                 HStack(alignment: .top, spacing: 14) {
-                    recommendationsCard
+                    stressAuditCard
                         .frame(maxWidth: .infinity)
 
                     calibrationHistoryAndExportCard
                         .frame(width: 330)
                 }
+
+                // 5. Personalized Longevity Insights
+                recommendationsCard
             }
-            .padding(18)
+            .padding(16)
         }
     }
 
@@ -70,7 +73,6 @@ public struct LongevityTabView: View {
                 }
 
                 HStack(spacing: 16) {
-                    // Radial Precision Score Ring
                     ZStack {
                         Circle()
                             .stroke(BBColors.recessedWell, lineWidth: 8)
@@ -212,7 +214,6 @@ public struct LongevityTabView: View {
                 }
 
                 HStack(spacing: 16) {
-                    // Health % Trend (handles both single-day baseline & multi-day logs cleanly)
                     Chart {
                         if dailies.count == 1, let only = dailies.first {
                             RuleMark(y: .value("Baseline Health", only.healthPercent))
@@ -277,9 +278,9 @@ public struct LongevityTabView: View {
                             }
                         }
                     }
-                    .frame(height: 145)
+                    .frame(height: 138)
+                    .clipped()
 
-                    // Thermal Avg/Peak Trend (handles single-day & multi-day cleanly)
                     Chart {
                         if dailies.count == 1, let only = dailies.first {
                             RuleMark(y: .value("Heat Guard", vm.policy.heatProtection.maxTempC))
@@ -376,7 +377,7 @@ public struct LongevityTabView: View {
                             }
                         }
                     }
-                    .frame(height: 145)
+                    .frame(height: 138)
                     .clipped()
                 }
             }
@@ -392,7 +393,103 @@ public struct LongevityTabView: View {
         }
     }
 
-    // MARK: - 4. Stress Audit Cards
+    // MARK: - 4. Pack DC Internal Resistance (mΩ) Telemetry Card
+
+    private var internalResistanceCard: some View {
+        let samples = vm.resistanceSamples
+        let latest = samples.last?.milliohms
+        let minVal = max(0.0, (samples.map(\.milliohms).min() ?? 30.0) - 8.0)
+        let maxVal = max(minVal + 20.0, (samples.map(\.milliohms).max() ?? 60.0) + 8.0)
+        let status: (String, Color) = {
+            guard let r = latest else { return ("SAMPLING", BBColors.textSecondary) }
+            if r <= 75 { return ("LOW IMPEDANCE", BBColors.bypassEmerald) }
+            if r <= 140 { return ("MODERATE", BBColors.thermalAmber) }
+            return ("ELEVATED", BBColors.alertCrimson)
+        }()
+
+        return InstrumentCard(padding: 15) {
+            VStack(alignment: .leading, spacing: 10) {
+                CardHeaderRow(
+                    title: "PACK DC INTERNAL RESISTANCE",
+                    subtitle: "Derived from |ΔV / ΔI| load steps · tracks true cell aging",
+                    icon: "bolt.ring.closed",
+                    iconColor: BBColors.voltageCyan
+                ) {
+                    InstrumentPill(status.0, color: status.1, showDot: false)
+                }
+
+                HStack(alignment: .center, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 3) {
+                            Text(latest.map { String(format: "%.1f", $0) } ?? "—")
+                                .font(.system(size: 24, weight: .bold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(status.1)
+                            Text("mΩ")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(BBColors.textSecondary)
+                        }
+                        Text(vm.resistanceInterpretation)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(BBColors.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(width: 175, alignment: .leading)
+
+                    if samples.count >= 2 {
+                        Chart(Array(samples.enumerated()), id: \.offset) { idx, pt in
+                            AreaMark(
+                                x: .value("Sample", idx),
+                                yStart: .value("Floor", minVal),
+                                yEnd: .value("mΩ", pt.milliohms)
+                            )
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: [BBColors.voltageCyan.opacity(0.26), BBColors.voltageCyan.opacity(0.02)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .interpolationMethod(.catmullRom)
+
+                            LineMark(
+                                x: .value("Sample", idx),
+                                y: .value("mΩ", pt.milliohms)
+                            )
+                            .foregroundStyle(BBColors.voltageCyan)
+                            .lineStyle(StrokeStyle(lineWidth: 2))
+                            .interpolationMethod(.catmullRom)
+                        }
+                        .chartYScale(domain: minVal...maxVal)
+                        .chartXAxis(.hidden)
+                        .chartYAxis {
+                            AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { value in
+                                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3])).foregroundStyle(BBColors.hairline)
+                                AxisValueLabel {
+                                    if let v = value.as(Double.self) {
+                                        Text(String(format: "%.0f", v))
+                                            .font(.system(size: 8.5, design: .monospaced))
+                                            .foregroundStyle(BBColors.textTertiary)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(height: 76)
+                        .clipped()
+                    } else {
+                        Text("Waiting for ≥600 mA charge/discharge step to measure live DC pack impedance.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(BBColors.textSecondary)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(BBColors.recessedWell))
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 5. Stress Audit Cards
 
     private var stressAuditCard: some View {
         let stress = vm.longevityReport.stress
@@ -460,7 +557,7 @@ public struct LongevityTabView: View {
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(BBColors.hairline, lineWidth: 0.75))
     }
 
-    // MARK: - 5. Cycle-to-80% Projection Card
+    // MARK: - 6. Cycle-to-80% Projection Card
 
     private var cycleProjectionCard: some View {
         let proj = vm.longevityReport.projection
@@ -515,14 +612,14 @@ public struct LongevityTabView: View {
         }
     }
 
-    // MARK: - 6. Recommendations + Calibration History & Export
+    // MARK: - 7. Recommendations + Calibration History & Export
 
     private var recommendationsCard: some View {
         InstrumentCard(padding: 15) {
             VStack(alignment: .leading, spacing: 10) {
                 CardHeaderRow(
                     title: "PERSONALIZED LONGEVITY INSIGHTS",
-                    subtitle: "Computed from live voltage, temperature & cycle velocity",
+                    subtitle: "Computed from live voltage, impedance, temperature & cycle velocity",
                     icon: "lightbulb.max.fill",
                     iconColor: BBColors.thermalAmber
                 )
@@ -561,7 +658,7 @@ public struct LongevityTabView: View {
                         .foregroundStyle(BBColors.textSecondary)
                 } else {
                     VStack(spacing: 6) {
-                        ForEach(vm.calibrationRecords.prefix(3)) { rec in
+                        ForEach(vm.calibrationRecords.prefix(2)) { rec in
                             let delta = rec.capacityAfterMah - rec.capacityBeforeMah
                             HStack {
                                 VStack(alignment: .leading, spacing: 1) {

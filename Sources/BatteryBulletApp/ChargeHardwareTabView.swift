@@ -2,11 +2,14 @@ import SwiftUI
 import BatteryBulletCore
 
 /// Dashboard Tab 2: Charge Limit Dial, Sailing Band, Heat Protection, Active Discharge,
-/// 6-Stage Calibration Wizard, MagSafe LED Switch, USB-PD Rail Matrix & 3-Cell Voltage Balance Meter
+/// Cool-Charge Acoustic Fan Curve, MagSafe LED, USB-C Charger Fingerprint,
+/// 5-PDO Rail Matrix, 3-Cell Voltage Balance & 6-Stage Calibration Wizard
 public struct ChargeHardwareTabView: View {
     @ObservedObject public var vm: BatteryBulletViewModel
 
     @State private var dischargeTarget: Double = 60
+    @State private var chargerNameDraft: String = ""
+    @State private var lastChargerSignature: String = ""
 
     public init(vm: BatteryBulletViewModel) {
         self.vm = vm
@@ -24,28 +27,45 @@ public struct ChargeHardwareTabView: View {
                         .frame(width: 328)
                 }
 
-                // Row 2: Guided 6-Stage Calibration Wizard + MagSafe LED Hardware Switch
+                // Row 2: Cool-Charge Acoustic Fan Curve + MagSafe LED Hardware Switch
                 HStack(alignment: .top, spacing: 14) {
-                    calibrationWizardCard
+                    coolChargeFanCard
                         .frame(maxWidth: .infinity)
 
                     magSafeLEDCard
                         .frame(width: 328)
                 }
 
-                // Row 3: USB-PD Voltage/Current Rail Matrix + 3-Cell Voltage Balance Meter
+                // Row 3: USB-C Charger & Cable Fingerprint + 3-Cell Voltage Balance Meter
                 HStack(alignment: .top, spacing: 14) {
-                    usbPDMatrixCard
+                    chargerFingerprintCard
                         .frame(maxWidth: .infinity)
 
                     cellBalanceCard
                         .frame(width: 328)
                 }
+
+                // Row 4: USB-PD Voltage/Current Rail Matrix
+                usbPDMatrixCard
+
+                // Row 5: Guided 6-Stage Calibration Wizard
+                calibrationWizardCard
             }
-            .padding(18)
+            .padding(16)
         }
         .onAppear {
             dischargeTarget = Double(vm.policy.dischargeTargetPercent ?? 60)
+            syncChargerDraft()
+        }
+        .onChange(of: vm.currentCharger?.signature) { _, _ in
+            syncChargerDraft()
+        }
+    }
+
+    private func syncChargerDraft() {
+        if let charger = vm.currentCharger, charger.signature != lastChargerSignature {
+            lastChargerSignature = charger.signature
+            chargerNameDraft = charger.customName
         }
     }
 
@@ -63,7 +83,7 @@ public struct ChargeHardwareTabView: View {
                     HStack(spacing: 5) {
                         ForEach([60, 75, 80, 90], id: \.self) { preset in
                             Button("\(preset)%") {
-                                vm.setChargeLimit(preset)
+                                vm.setChargeLimit(preset, isManualUserAction: true)
                             }
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(vm.policy.chargeLimit == preset ? BBColors.signalOrange : BBColors.textSecondary)
@@ -83,7 +103,7 @@ public struct ChargeHardwareTabView: View {
                         sailingFloor: vm.policy.sailingFloorPercent,
                         sailingEnabled: vm.policy.sailing.enabled,
                         accentColor: vm.statusBadgeColor,
-                        size: 104,
+                        size: 100,
                         lineWidth: 9,
                         subtitle: "CAP \(vm.policy.chargeLimit)%"
                     )
@@ -116,7 +136,7 @@ public struct ChargeHardwareTabView: View {
                             currentSoc: vm.snapshot.stateOfCharge,
                             sailingEnabled: vm.policy.sailing.enabled,
                             sailingDrop: vm.policy.sailing.dropPercent,
-                            onCommit: { vm.setChargeLimit($0) }
+                            onCommit: { vm.setChargeLimit($0, isManualUserAction: true) }
                         )
                     }
                 }
@@ -171,7 +191,6 @@ public struct ChargeHardwareTabView: View {
     private var heatAndDischargeCard: some View {
         InstrumentCard(padding: 15) {
             VStack(alignment: .leading, spacing: 12) {
-                // Heat Protection Section
                 CardHeaderRow(
                     title: "HEAT GUARD",
                     subtitle: "Pause charge above temp limit",
@@ -231,7 +250,6 @@ public struct ChargeHardwareTabView: View {
 
                 Divider().overlay(BBColors.hairline)
 
-                // Active Discharge Section
                 HStack {
                     MicroLabel("ACTIVE DISCHARGE", color: BBColors.textPrimary)
                     Spacer()
@@ -274,7 +292,265 @@ public struct ChargeHardwareTabView: View {
         }
     }
 
-    // MARK: - 3. Guided 6-Stage Calibration Wizard
+    // MARK: - 3. Cool-Charge Acoustic Fan Curve (F0md / F0Tg)
+
+    private var coolChargeFanCard: some View {
+        let minRPM = max(1200.0, vm.snapshot.fan.rpmMin)
+        let maxRPM = max(minRPM + 500, vm.snapshot.fan.rpmMax)
+        let clampedTarget = min(maxRPM, max(minRPM, Double(vm.fanControl.targetRPM)))
+
+        return InstrumentCard(
+            padding: 15,
+            accentBorder: vm.fanOverrideActive ? BBColors.voltageCyan : nil
+        ) {
+            VStack(alignment: .leading, spacing: 11) {
+                CardHeaderRow(
+                    title: "COOL-CHARGE ACOUSTIC FAN CURVE",
+                    subtitle: "SMC F0md/F0Tg pre-cooling during fast charge",
+                    icon: "fan.fill",
+                    iconColor: BBColors.voltageCyan
+                ) {
+                    HStack(spacing: 8) {
+                        if vm.fanOverrideActive {
+                            InstrumentPill("COOLING ACTIVE", color: BBColors.voltageCyan)
+                        } else {
+                            InstrumentPill(String(format: "%.0f RPM", vm.snapshot.fan.rpmActual), color: BBColors.textSecondary, showDot: false)
+                        }
+                        Toggle("", isOn: Binding(
+                            get: { vm.fanControl.enabled },
+                            set: { enabled in
+                                var cfg = vm.fanControl
+                                cfg.enabled = enabled
+                                vm.setFanControl(cfg)
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    }
+                }
+
+                // Live RPM Bar with Target Marker
+                VStack(spacing: 5) {
+                    GeometryReader { geo in
+                        let liveFrac = min(1.0, max(0.02, vm.snapshot.fan.rpmActual / maxRPM))
+                        let targetFrac = min(1.0, max(0.02, clampedTarget / maxRPM))
+                        ZStack(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 4).fill(BBColors.recessedWell)
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(vm.fanOverrideActive ? BBColors.voltageCyan : BBColors.bypassEmerald)
+                                .frame(width: geo.size.width * liveFrac)
+                            Rectangle()
+                                .fill(BBColors.signalOrange)
+                                .frame(width: 2, height: 12)
+                                .offset(x: geo.size.width * targetFrac - 1)
+                        }
+                    }
+                    .frame(height: 10)
+
+                    HStack {
+                        Text("TARGET RPM: \(vm.fanControl.targetRPM)")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(BBColors.signalOrange)
+                        Spacer()
+                        Text(String(format: "LIVE %.0f / %.0f RPM", vm.snapshot.fan.rpmActual, maxRPM))
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(BBColors.textSecondary)
+                    }
+                }
+
+                // Target RPM Slider + Trigger/Release Temp + Fast-Charge Toggle
+                VStack(spacing: 8) {
+                    Slider(
+                        value: Binding(
+                            get: { clampedTarget },
+                            set: { vm.fanControl.targetRPM = Int($0) }
+                        ),
+                        in: minRPM...maxRPM,
+                        step: 100
+                    ) { editing in
+                        if !editing {
+                            vm.setFanControl(vm.fanControl)
+                        }
+                    }
+                    .tint(BBColors.voltageCyan)
+                    .controlSize(.small)
+
+                    HStack(spacing: 12) {
+                        HStack(spacing: 4) {
+                            Text("TRIGGER")
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .foregroundStyle(BBColors.textTertiary)
+                            Stepper(
+                                value: Binding(
+                                    get: { Int(vm.fanControl.triggerTempC) },
+                                    set: { val in
+                                        var cfg = vm.fanControl
+                                        cfg.triggerTempC = Double(val)
+                                        cfg.releaseTempC = min(cfg.releaseTempC, Double(val - 2))
+                                        vm.setFanControl(cfg)
+                                    }
+                                ),
+                                in: 30...42
+                            ) {
+                                Text("\(Int(vm.fanControl.triggerTempC))°C")
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(BBColors.thermalAmber)
+                            }
+                        }
+
+                        HStack(spacing: 4) {
+                            Text("RELEASE")
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .foregroundStyle(BBColors.textTertiary)
+                            Stepper(
+                                value: Binding(
+                                    get: { Int(vm.fanControl.releaseTempC) },
+                                    set: { val in
+                                        var cfg = vm.fanControl
+                                        cfg.releaseTempC = Double(val)
+                                        vm.setFanControl(cfg)
+                                    }
+                                ),
+                                in: 25...max(26, Int(vm.fanControl.triggerTempC) - 1)
+                            ) {
+                                Text("\(Int(vm.fanControl.releaseTempC))°C")
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(BBColors.bypassEmerald)
+                            }
+                        }
+
+                        Spacer()
+
+                        Toggle("Fast-Charge Cool", isOn: Binding(
+                            get: { vm.fanControl.coolWhileFastCharging },
+                            set: { on in
+                                var cfg = vm.fanControl
+                                cfg.coolWhileFastCharging = on
+                                vm.setFanControl(cfg)
+                            }
+                        ))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    }
+                }
+                .opacity(vm.fanControl.enabled ? 1.0 : 0.5)
+            }
+        }
+    }
+
+    // MARK: - 4. USB-C Charger & Cable Fingerprint Card
+
+    private var chargerFingerprintCard: some View {
+        let charger = vm.currentCharger
+        let throttled = charger?.isCableThrottled ?? false
+
+        return InstrumentCard(
+            padding: 15,
+            accentBorder: throttled ? BBColors.alertCrimson : nil
+        ) {
+            VStack(alignment: .leading, spacing: 11) {
+                CardHeaderRow(
+                    title: "USB-C CHARGER & CABLE FINGERPRINT",
+                    subtitle: charger != nil
+                        ? "Signature \(charger!.signature.prefix(16)) · \(vm.savedChargers.count) saved"
+                        : "Connect a USB-C charger to fingerprint & bind a profile",
+                    icon: "powerplug.portrait.fill",
+                    iconColor: throttled ? BBColors.alertCrimson : BBColors.bypassEmerald
+                ) {
+                    if let charger {
+                        InstrumentPill(
+                            throttled ? "CABLE THROTTLED" : "\(charger.ratedWatts)W VERIFIED",
+                            color: throttled ? BBColors.alertCrimson : BBColors.bypassEmerald
+                        )
+                    }
+                }
+
+                if let charger {
+                    if throttled {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(BBColors.alertCrimson)
+                            Text(charger.throttleReason ?? "Negotiated wattage is well below adapter rating — try a 100W E-Marked USB-C cable.")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(BBColors.textPrimary)
+                        }
+                        .padding(9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(BBColors.alertCrimson.opacity(0.13)))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(BBColors.alertCrimson.opacity(0.45), lineWidth: 0.8))
+                    }
+
+                    // Inline Name Editor + Profile Binding Picker
+                    HStack(spacing: 8) {
+                        TextField("Custom charger name", text: $chargerNameDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, weight: .medium))
+
+                        Button("Save Name") {
+                            vm.renameCharger(signature: charger.signature, name: chargerNameDraft)
+                        }
+                        .buttonStyle(TactileInstrumentButtonStyle(compact: true))
+                        .foregroundStyle(BBColors.textPrimary)
+
+                        Picker(
+                            "Bind",
+                            selection: Binding<UUID?>(
+                                get: { charger.boundProfileID },
+                                set: { vm.bindCharger(signature: charger.signature, profileID: $0) }
+                            )
+                        ) {
+                            Text("No Profile Lock").tag(UUID?.none)
+                            ForEach(vm.profiles) { prof in
+                                Text(prof.name).tag(Optional(prof.id))
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 146)
+                    }
+
+                    // 3 Metric Tiles
+                    HStack(spacing: 8) {
+                        chargerMetricTile("RATED", "\(charger.ratedWatts)W", accent: BBColors.textPrimary)
+                        chargerMetricTile(
+                            "NEGOTIATED",
+                            String(format: "%.0fW (%.0fV)", charger.negotiatedWatts, charger.negotiatedVoltageV),
+                            accent: throttled ? BBColors.alertCrimson : BBColors.voltageCyan
+                        )
+                        chargerMetricTile(
+                            "LOSS EST.",
+                            String(format: "%.1f%%", charger.efficiencyLossPercent),
+                            accent: charger.efficiencyLossPercent > 12 ? BBColors.thermalAmber : BBColors.bypassEmerald
+                        )
+                    }
+                } else {
+                    Text("On battery — plug in any USB-C PD adapter to inspect cable negotiation, track efficiency loss, and lock a custom profile.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(BBColors.textSecondary)
+                        .padding(.vertical, 8)
+                }
+            }
+        }
+    }
+
+    private func chargerMetricTile(_ label: String, _ value: String, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2.5) {
+            Text(label)
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(BBColors.textTertiary)
+            Text(value)
+                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(accent)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 7.5).fill(BBColors.recessedWell))
+    }
+
+    // MARK: - 5. Guided 6-Stage Calibration Wizard
 
     private var calibrationWizardCard: some View {
         let stages: [(CalibrationPhase, String, String)] = [
@@ -315,7 +591,6 @@ public struct ChargeHardwareTabView: View {
                     }
                 }
 
-                // 6-Stage Visual Stepper Track
                 HStack(spacing: 6) {
                     ForEach(Array(stages.enumerated()), id: \.offset) { idx, stage in
                         let isDone = currentIndex > idx
@@ -372,7 +647,7 @@ public struct ChargeHardwareTabView: View {
         }
     }
 
-    // MARK: - 4. MagSafe LED 5-Mode Hardware Switch
+    // MARK: - 6. MagSafe LED 5-Mode Hardware Switch
 
     private var magSafeLEDCard: some View {
         InstrumentCard(padding: 15) {
@@ -424,7 +699,7 @@ public struct ChargeHardwareTabView: View {
         }
     }
 
-    // MARK: - 5. USB-PD Voltage/Current Rail Matrix
+    // MARK: - 7. USB-PD Voltage/Current Rail Matrix
 
     private var usbPDMatrixCard: some View {
         let profiles = vm.snapshot.adapter.pdoProfiles
@@ -502,7 +777,7 @@ public struct ChargeHardwareTabView: View {
         }
     }
 
-    // MARK: - 6. 3-Cell Voltage Balance Meter
+    // MARK: - 8. 3-Cell Voltage Balance Meter
 
     private var cellBalanceCard: some View {
         let cells = vm.snapshot.cells.cellMillivolts
@@ -533,7 +808,6 @@ public struct ChargeHardwareTabView: View {
                 } else {
                     VStack(spacing: 8) {
                         ForEach(Array(cells.enumerated()), id: \.offset) { idx, mv in
-                            // Lithium-ion per-cell operating window 3000mV – 4350mV
                             let frac = min(1.0, max(0.05, Double(mv - 3000) / 1350.0))
                             HStack(spacing: 8) {
                                 Text("CELL \(idx + 1)")

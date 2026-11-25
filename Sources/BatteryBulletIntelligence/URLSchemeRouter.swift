@@ -1,8 +1,69 @@
 import Foundation
 import BatteryBulletCore
 
+/// App-level UI actions triggered via `batterybullet://` deep links (e.g. Floating HUD toggle).
+public enum AppURLAction: Sendable, Equatable {
+    case toggleHUD
+    case showHUD
+    case hideHUD
+    case openDashboard
+}
+
+/// Unified URL route result distinguishing daemon hardware commands from app-level UI actions.
+public enum URLRouteResult: Sendable {
+    case daemonCommand(DaemonCommand)
+    case appAction(AppURLAction)
+}
+
 /// Parses `batterybullet://` deep links for Apple Shortcuts, Raycast, Alfred, and shell automation.
 public enum URLSchemeRouter {
+    /// Parses both daemon commands and app-level UI actions (such as `batterybullet://hud/toggle`).
+    public static func parseRoute(url: URL) -> URLRouteResult? {
+        if let appAction = parseAppAction(url: url) {
+            return .appAction(appAction)
+        }
+        if let cmd = parse(url: url) {
+            return .daemonCommand(cmd)
+        }
+        return nil
+    }
+
+    /// Parses app-level UI deep links (`batterybullet://hud/toggle`, `hud/show`, `hud/hide`, `dashboard`).
+    public static func parseAppAction(url: URL) -> AppURLAction? {
+        guard url.scheme?.lowercased() == "batterybullet" else { return nil }
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let hostAction = (components?.host ?? url.host ?? "").lowercased()
+        let pathParts = url.pathComponents
+            .filter { $0 != "/" && !$0.isEmpty }
+            .map { $0.lowercased() }
+
+        let action: String
+        let subpaths: [String]
+        if !hostAction.isEmpty {
+            action = hostAction
+            subpaths = pathParts
+        } else if let first = pathParts.first {
+            action = first
+            subpaths = Array(pathParts.dropFirst())
+        } else {
+            return nil
+        }
+
+        switch action {
+        case "hud":
+            switch subpaths.first ?? "toggle" {
+            case "toggle": return .toggleHUD
+            case "show", "open", "on": return .showHUD
+            case "hide", "close", "off": return .hideHUD
+            default: return nil
+            }
+        case "dashboard":
+            return .openDashboard
+        default:
+            return nil
+        }
+    }
+
     public static func parse(url: URL) -> DaemonCommand? {
         guard url.scheme?.lowercased() == "batterybullet" else {
             return nil
@@ -128,6 +189,64 @@ public enum URLSchemeRouter {
             default:
                 return nil
             }
+
+        case "fan":
+            let mode = (queryMap["mode"] ?? subpaths.first)?.lowercased()
+            let explicitRPM = queryMap["rpm"].flatMap(Int.init)
+            let triggerC = queryMap["trigger"].flatMap(Double.init) ?? queryMap["triggerc"].flatMap(Double.init) ?? 34.0
+            let releaseC = queryMap["release"].flatMap(Double.init) ?? queryMap["releasec"].flatMap(Double.init) ?? max(24.0, triggerC - 4.0)
+            switch mode {
+            case "cool", "on", "enable", "enabled":
+                let rpm = min(6500, max(1500, explicitRPM ?? 3800))
+                return .setFanControl(
+                    CoolChargeFanConfig(
+                        enabled: true,
+                        targetRPM: rpm,
+                        triggerTempC: min(45.0, max(28.0, triggerC)),
+                        releaseTempC: min(42.0, max(22.0, releaseC)),
+                        coolWhileFastCharging: true,
+                        fastChargeThresholdWatts: 35.0
+                    )
+                )
+            case "auto", "off", "disable", "disabled":
+                return .setFanControl(CoolChargeFanConfig(enabled: false))
+            case "rpm":
+                guard let rpm = explicitRPM ?? (subpaths.count > 1 ? Int(subpaths[1]) : nil) else { return nil }
+                let clamped = min(6500, max(1500, rpm))
+                return .setFanControl(
+                    CoolChargeFanConfig(
+                        enabled: true,
+                        targetRPM: clamped,
+                        triggerTempC: min(45.0, max(28.0, triggerC)),
+                        releaseTempC: min(42.0, max(22.0, releaseC)),
+                        coolWhileFastCharging: true,
+                        fastChargeThresholdWatts: 35.0
+                    )
+                )
+            default:
+                if let rpm = explicitRPM {
+                    return .setFanControl(CoolChargeFanConfig(enabled: true, targetRPM: min(6500, max(1500, rpm))))
+                }
+                return nil
+            }
+
+        case "lowpower", "lpm":
+            let autoRaw = queryMap["auto"] ?? queryMap["enabled"] ?? subpaths.first
+            guard let autoRaw, let autoEnabled = parseBool(autoRaw) else { return nil }
+            let threshold = queryMap["threshold"].flatMap(Int.init)
+                ?? queryMap["percent"].flatMap(Int.init)
+                ?? (subpaths.count > 1 ? Int(subpaths[1]) : nil)
+                ?? 100
+            let restoreAC = queryMap["restore"].flatMap(parseBool)
+                ?? queryMap["restoreonac"].flatMap(parseBool)
+                ?? true
+            return .setLowPowerPolicy(
+                LowPowerModePolicy(
+                    autoEnableOnBattery: autoEnabled,
+                    batteryThresholdPercent: min(100, max(5, threshold)),
+                    autoRestoreOnAC: restoreAC
+                )
+            )
 
         case "restore", "reset":
             return .restoreDefaults

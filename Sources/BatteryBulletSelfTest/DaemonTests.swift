@@ -9,7 +9,11 @@ private func makeSnapshot(
     isCharging: Bool = false,
     isFullyCharged: Bool = false,
     batteryTempC: Double = 27.0,
-    isAdapterDisabled: Bool = false
+    isAdapterDisabled: Bool = false,
+    batteryPowerWatts: Double = 0,
+    fanCount: Int = 1,
+    rpmMin: Double = 2317,
+    rpmMax: Double = 6550
 ) -> BatteryTelemetrySnapshot {
     BatteryTelemetrySnapshot(
         stateOfCharge: soc,
@@ -17,8 +21,10 @@ private func makeSnapshot(
         isExternalConnected: isExternalConnected,
         isCharging: isCharging,
         isFullyCharged: isFullyCharged,
+        powerFlow: PowerFlowMetrics(batteryPowerWatts: batteryPowerWatts),
         thermals: ThermalMetrics(batteryTempC: batteryTempC),
-        charger: ChargerStatusMetrics(isAdapterDisabled: isAdapterDisabled)
+        charger: ChargerStatusMetrics(isAdapterDisabled: isAdapterDisabled),
+        fan: FanMetrics(fanCount: fanCount, rpmActual: rpmMin, rpmMin: rpmMin, rpmMax: rpmMax)
     )
 }
 
@@ -379,8 +385,11 @@ func runDaemonTests() -> BBTestSuiteResult {
         final class MockDaemonState: @unchecked Sendable {
             let lock = NSLock()
             var policy = ChargePolicy()
+            var fanControl = CoolChargeFanConfig()
+            var lowPowerPolicy = LowPowerModePolicy()
             var calibration = CalibrationState()
             var engine = ControlEngine()
+            var fanEngine = CoolChargeFanEngine()
 
             func handle(_ cmd: DaemonCommand) -> DaemonResponse {
                 lock.lock()
@@ -428,18 +437,29 @@ func runDaemonTests() -> BBTestSuiteResult {
                 case .cancelCalibration:
                     calibration.phase = .cancelled
                     return DaemonResponse(ok: true, message: "cal cancelled", status: status())
+                case .setFanControl(let cfg):
+                    fanControl = CoolChargeFanEngine.sanitize(cfg)
+                    if !fanControl.enabled { fanEngine.resetOverride() }
+                    return DaemonResponse(ok: true, message: "fan updated", status: status())
+                case .setLowPowerPolicy(let lpm):
+                    lowPowerPolicy = LowPowerModeEngine.sanitize(lpm)
+                    return DaemonResponse(ok: true, message: "lpm updated", status: status())
                 case .restoreDefaults:
                     policy = ChargePolicy()
+                    fanControl = CoolChargeFanConfig()
+                    lowPowerPolicy = LowPowerModePolicy()
+                    fanEngine.resetOverride()
                     calibration = CalibrationState()
                     return DaemonResponse(ok: true, message: "restored", status: status())
                 }
             }
 
             func status() -> DaemonStatus {
-                let snap = makeSnapshot(soc: 76)
+                let snap = makeSnapshot(soc: 76, batteryTempC: 35.0, batteryPowerWatts: 42.0)
                 let dec = engine.evaluate(policy: policy, telemetry: snap, calibration: calibration)
+                let fanDec = fanEngine.evaluate(config: fanControl, telemetry: snap)
                 return DaemonStatus(
-                    daemonVersion: "1.0.0",
+                    daemonVersion: "2.0.0",
                     isRunningAsRoot: false,
                     isConnectedToHardware: true,
                     uptimeSeconds: 12.5,
@@ -447,7 +467,11 @@ func runDaemonTests() -> BBTestSuiteResult {
                     activePolicy: policy,
                     calibration: calibration,
                     lastHardwareAction: dec.actionDescription,
-                    latestTelemetry: snap
+                    latestTelemetry: snap,
+                    fanControl: fanControl,
+                    fanOverrideActive: fanDec.overrideActive,
+                    lowPowerPolicy: lowPowerPolicy,
+                    lowPowerModeActive: false
                 )
             }
         }
@@ -526,8 +550,26 @@ func runDaemonTests() -> BBTestSuiteResult {
         }
         r.expect(concurrentPassed == 8, "IPC server handles 8 concurrent client connections cleanly (\(concurrentPassed)/8)")
 
+        let fanCfg = CoolChargeFanConfig(
+            enabled: true,
+            targetRPM: 4100,
+            triggerTempC: 34.0,
+            releaseTempC: 30.0,
+            coolWhileFastCharging: true,
+            fastChargeThresholdWatts: 35.0
+        )
+        let fanResp = client.send(.setFanControl(fanCfg))
+        r.expect(fanResp.ok && fanResp.status?.fanControl == fanCfg, "IPC setFanControl round-trip updates fanControl")
+        r.expect(fanResp.status?.fanOverrideActive == true, "IPC setFanControl activates fanOverrideActive when temp/charge triggers")
+
+        let lpmCfg = LowPowerModePolicy(autoEnableOnBattery: true, batteryThresholdPercent: 60, autoRestoreOnAC: true)
+        let lpmResp = client.send(.setLowPowerPolicy(lpmCfg))
+        r.expect(lpmResp.ok && lpmResp.status?.lowPowerPolicy == lpmCfg, "IPC setLowPowerPolicy round-trip updates lowPowerPolicy")
+
         let restoreResp = client.send(.restoreDefaults)
         r.expect(restoreResp.ok && restoreResp.status?.activePolicy.chargeLimit == 80, "IPC restoreDefaults resets policy to 80%")
+        r.expect(restoreResp.status?.fanControl.enabled == false && restoreResp.status?.fanOverrideActive == false, "IPC restoreDefaults disables Cool-Charge fan override")
+        r.expect(restoreResp.status?.lowPowerPolicy.autoEnableOnBattery == false, "IPC restoreDefaults resets lowPowerPolicy")
 
         // Peer authorization & DaemonInstaller plist checks
         r.expect(BatteryBulletIPCServer.isAuthorizedPeer(uid: 0) == true, "Peer auth always allows root UID 0")
@@ -544,6 +586,194 @@ func runDaemonTests() -> BBTestSuiteResult {
         r.expect(client.isDaemonReachable() == false, "Client reports unreachable after server stop()")
         let deadResp = client.send(.ping, timeout: 0.3)
         r.expect(deadResp.ok == false, "Sending to stopped socket returns ok=false cleanly")
+    }
+
+    // MARK: - 10. Cool-Charge Acoustic Fan Engine (Thermal Hysteresis, Fast-Charge, Safety)
+    do {
+        var fanEngine = CoolChargeFanEngine()
+        let config = CoolChargeFanConfig(
+            enabled: true,
+            targetRPM: 3800,
+            triggerTempC: 34.0,
+            releaseTempC: 30.0,
+            coolWhileFastCharging: true,
+            fastChargeThresholdWatts: 35.0
+        )
+
+        // Standby below trigger temp and below fast-charge threshold
+        let s1 = fanEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 33.5, batteryPowerWatts: 20.0))
+        r.expect(s1.overrideActive == false && s1.targetRPM == nil, "Cool-Charge stays auto at 33.5C & 20W")
+
+        // Trigger at 34.0C
+        let s2 = fanEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 34.0, batteryPowerWatts: 10.0))
+        r.expect(s2.overrideActive == true && s2.targetRPM == 3800, "Cool-Charge latches ON at 34.0C with 3800 RPM")
+
+        // Hysteresis band: 32.0C and 30.1C stay latched ON
+        let s3 = fanEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 32.0, batteryPowerWatts: 0.0))
+        r.expect(s3.overrideActive == true && s3.targetRPM == 3800, "Cool-Charge holds hysteresis at 32.0C")
+        let s4 = fanEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 30.1, batteryPowerWatts: 0.0))
+        r.expect(s4.overrideActive == true && s4.targetRPM == 3800, "Cool-Charge holds hysteresis at 30.1C")
+
+        // Release at 30.0C -> restores automatic fan control
+        let s5 = fanEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 30.0, batteryPowerWatts: 0.0))
+        r.expect(s5.overrideActive == false && s5.targetRPM == nil, "Cool-Charge releases to auto at 30.0C")
+        r.expect(s5.updatedMemory.isOverrideLatched == false, "Cool-Charge unlatches memory at releaseTempC")
+
+        // Fast-charge trigger even when battery is cool (27.0C)
+        let fc1 = fanEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 27.0, batteryPowerWatts: 40.0))
+        r.expect(fc1.overrideActive == true && fc1.targetRPM == 3800, "Fast charging (40W >= 35W) triggers Cool-Charge at 27.0C")
+
+        // Fast charge ends while battery is still cool (27.0C <= 30.0C) -> immediately releases
+        let fc2 = fanEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 27.0, batteryPowerWatts: 12.0))
+        r.expect(fc2.overrideActive == false && fc2.targetRPM == nil, "Fast-charge stop at 27.0C releases back to auto")
+
+        // Fast charge warms battery to 32.5C then stops -> stays cooling until <= 30.0C
+        let fc3 = fanEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 32.5, batteryPowerWatts: 45.0))
+        r.expect(fc3.overrideActive == true, "Fast charging at 32.5C latches Cool-Charge")
+        let fc4 = fanEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 32.5, batteryPowerWatts: 5.0))
+        r.expect(fc4.overrideActive == true, "After fast-charge stops at 32.5C (> 30.0C), Cool-Charge keeps cooling")
+        let fc5 = fanEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 29.8, batteryPowerWatts: 5.0))
+        r.expect(fc5.overrideActive == false && fc5.targetRPM == nil, "Cooled to 29.8C after fast-charge restores auto")
+
+        // Heavy discharging (-45W) must NOT trigger fast-charge cooling
+        let dis = fanEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 28.0, batteryPowerWatts: -45.0))
+        r.expect(dis.overrideActive == false, "Negative batteryPowerWatts (discharging) does not trigger fast-charge cooling")
+
+        // RPM clamping strictly to [rpmMin, rpmMax]
+        var clampLowCfg = config
+        clampLowCfg.targetRPM = 1100
+        let clLow = CoolChargeFanEngine.evaluate(
+            config: clampLowCfg,
+            telemetry: makeSnapshot(batteryTempC: 36.0, rpmMin: 2317, rpmMax: 6550)
+        )
+        r.expect(clLow.overrideActive && clLow.targetRPM == 2317, "Cool-Charge clamps RPM floor to hardware rpmMin (2317)")
+
+        var clampHighCfg = config
+        clampHighCfg.targetRPM = 9000
+        let clHigh = CoolChargeFanEngine.evaluate(
+            config: clampHighCfg,
+            telemetry: makeSnapshot(batteryTempC: 36.0, rpmMin: 2317, rpmMax: 6550)
+        )
+        r.expect(clHigh.overrideActive && clHigh.targetRPM == 6550, "Cool-Charge clamps RPM ceiling to hardware rpmMax (6550)")
+
+        // Fanless Mac guard
+        let fanless = CoolChargeFanEngine.evaluate(
+            config: config,
+            telemetry: makeSnapshot(batteryTempC: 38.0, fanCount: 0, rpmMin: 0, rpmMax: 0)
+        )
+        r.expect(fanless.overrideActive == false && fanless.targetRPM == nil, "Fanless Mac (fanCount=0) never overrides fan")
+
+        // CRITICAL SAFETY: sleep & shutdown/reset ALWAYS release fan override back to automatic
+        var safetyEngine = CoolChargeFanEngine()
+        let hotStart = safetyEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 36.0))
+        r.expect(hotStart.overrideActive == true, "Pre-sleep fan override active at 36.0C")
+        let onSleep = safetyEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 36.0), isSystemSleeping: true)
+        r.expect(onSleep.overrideActive == false && onSleep.targetRPM == nil, "Sleep ALWAYS restores automatic fan control")
+        r.expect(onSleep.updatedMemory.isOverrideLatched == false, "Sleep clears fan override latch")
+
+        // Shutdown / resetOverride clears latch
+        _ = safetyEngine.evaluate(config: config, telemetry: makeSnapshot(batteryTempC: 36.0))
+        r.expect(safetyEngine.memory.isOverrideLatched == true, "Latched before resetOverride")
+        safetyEngine.resetOverride()
+        r.expect(safetyEngine.memory.isOverrideLatched == false, "resetOverride (shutdown/restore) clears fan override latch")
+
+        // Disabling config releases immediately
+        var offCfg = config
+        offCfg.enabled = false
+        let disabledDec = CoolChargeFanEngine.evaluate(
+            config: offCfg,
+            telemetry: makeSnapshot(batteryTempC: 37.0),
+            memory: CoolChargeFanMemory(isOverrideLatched: true)
+        )
+        r.expect(disabledDec.overrideActive == false && disabledDec.targetRPM == nil, "Disabling Cool-Charge restores automatic fan immediately")
+    }
+
+    // MARK: - 11. Automatic macOS Low Power Mode Engine & pmset Parser
+    do {
+        // pmset -g parser verification
+        let samplePmsetOff = """
+        System-wide power settings:
+         SleepDisabled\t\t0
+        Currently in use:
+         hibernatemode        3
+         lowpowermode         0
+         womp                 0
+        """
+        let samplePmsetOn = "Currently in use:\n lowpowermode         1\n"
+        r.expect(LowPowerModeEngine.parsePmsetLowPowerMode(output: samplePmsetOff) == false, "pmset parser reads lowpowermode 0 as false")
+        r.expect(LowPowerModeEngine.parsePmsetLowPowerMode(output: samplePmsetOn) == true, "pmset parser reads lowpowermode 1 as true")
+        r.expect(LowPowerModeEngine.parsePmsetLowPowerMode(output: "standby 1\n") == nil, "pmset parser returns nil when key absent")
+
+        // Unplug -> auto-enable, Plug back into AC -> auto-restore OFF
+        var lpmEngine = LowPowerModeEngine()
+        let policy = LowPowerModePolicy(autoEnableOnBattery: true, batteryThresholdPercent: 100, autoRestoreOnAC: true)
+
+        let onAC0 = lpmEngine.evaluate(policy: policy, telemetry: makeSnapshot(soc: 80, isExternalConnected: true), systemLowPowerModeActive: false)
+        r.expect(onAC0.action == .noChange, "On AC with LPM off makes no change")
+        lpmEngine.commit(onAC0.updatedMemory)
+
+        let unplugged = lpmEngine.evaluate(policy: policy, telemetry: makeSnapshot(soc: 80, isExternalConnected: false), systemLowPowerModeActive: false)
+        r.expect(unplugged.action == .enable && unplugged.updatedMemory.enabledByBatteryBullet == true, "Unplugging enables Low Power Mode & records ownership")
+        lpmEngine.commit(unplugged.updatedMemory)
+
+        // Still unplugged with LPM already active -> noChange
+        let stillBatt = lpmEngine.evaluate(policy: policy, telemetry: makeSnapshot(soc: 75, isExternalConnected: false), systemLowPowerModeActive: true)
+        r.expect(stillBatt.action == .noChange && stillBatt.updatedMemory.enabledByBatteryBullet == true, "Staying on battery keeps LPM active without redundant writes")
+        lpmEngine.commit(stillBatt.updatedMemory)
+
+        // Plugged back into AC -> restores LPM off because BatteryBullet enabled it
+        let replugged = lpmEngine.evaluate(policy: policy, telemetry: makeSnapshot(soc: 75, isExternalConnected: true), systemLowPowerModeActive: true)
+        r.expect(replugged.action == .disable && replugged.updatedMemory.enabledByBatteryBullet == false, "Reconnecting AC restores Low Power Mode off when BatteryBullet enabled it")
+        lpmEngine.commit(replugged.updatedMemory)
+
+        // CRITICAL UX: NEVER fight a user who manually enabled Low Power Mode while on AC!
+        let userManualOnAC = lpmEngine.evaluate(policy: policy, telemetry: makeSnapshot(soc: 80, isExternalConnected: true), systemLowPowerModeActive: true)
+        r.expect(userManualOnAC.action == .noChange && userManualOnAC.expectedActive == true, "Manual Low Power Mode on AC is NEVER disabled by BatteryBullet")
+        lpmEngine.commit(userManualOnAC.updatedMemory)
+
+        // If user already had LPM ON before unplugging, plugging back into AC still preserves user's manual setting!
+        let unplugPreOn = lpmEngine.evaluate(policy: policy, telemetry: makeSnapshot(soc: 80, isExternalConnected: false), systemLowPowerModeActive: true)
+        r.expect(unplugPreOn.action == .noChange && unplugPreOn.updatedMemory.enabledByBatteryBullet == false, "Pre-existing user LPM on unplug does not transfer ownership")
+        lpmEngine.commit(unplugPreOn.updatedMemory)
+        let replugPreOn = lpmEngine.evaluate(policy: policy, telemetry: makeSnapshot(soc: 70, isExternalConnected: true), systemLowPowerModeActive: true)
+        r.expect(replugPreOn.action == .noChange, "Reconnecting AC preserves pre-existing user-enabled LPM")
+        lpmEngine.commit(replugPreOn.updatedMemory)
+
+        // Threshold gating (< 100%): only enables once battery drops <= batteryThresholdPercent
+        var threshEngine = LowPowerModeEngine()
+        let threshPolicy = LowPowerModePolicy(autoEnableOnBattery: true, batteryThresholdPercent: 40, autoRestoreOnAC: true)
+
+        let aboveThresh = threshEngine.evaluate(policy: threshPolicy, telemetry: makeSnapshot(soc: 65, isExternalConnected: false), systemLowPowerModeActive: false)
+        r.expect(aboveThresh.action == .noChange, "On battery at 65% (> 40% threshold) does not enable LPM yet")
+        threshEngine.commit(aboveThresh.updatedMemory)
+
+        let atThresh = threshEngine.evaluate(policy: threshPolicy, telemetry: makeSnapshot(soc: 40, isExternalConnected: false), systemLowPowerModeActive: false)
+        r.expect(atThresh.action == .enable && atThresh.updatedMemory.enabledByBatteryBullet == true, "Dropping to 40% (<= 40% threshold) enables LPM")
+        threshEngine.commit(atThresh.updatedMemory)
+
+        // User manually turns LPM OFF during same battery session -> do NOT fight them!
+        let userTurnedOff = threshEngine.evaluate(policy: threshPolicy, telemetry: makeSnapshot(soc: 38, isExternalConnected: false), systemLowPowerModeActive: false)
+        r.expect(userTurnedOff.action == .noChange && userTurnedOff.updatedMemory.enabledByBatteryBullet == false, "Respects user manually disabling LPM during same battery session")
+        threshEngine.commit(userTurnedOff.updatedMemory)
+
+        // Active Discharge on AC (adapter isolated via CHIE) does NOT falsely trigger battery Low Power Mode
+        let disLpmEngine = LowPowerModeEngine()
+        let disOnAC = disLpmEngine.evaluate(
+            policy: policy,
+            telemetry: makeSnapshot(soc: 85, isExternalConnected: false, isAdapterDisabled: true),
+            systemLowPowerModeActive: false,
+            adapterActivelyIsolated: true
+        )
+        r.expect(disOnAC.action == .noChange, "Active Discharge while plugged in does not trigger battery Low Power Mode")
+
+        // autoRestoreOnAC = false keeps LPM enabled when plugging back into AC
+        var noRestoreEngine = LowPowerModeEngine()
+        let noRestorePolicy = LowPowerModePolicy(autoEnableOnBattery: true, batteryThresholdPercent: 100, autoRestoreOnAC: false)
+        let nr1 = noRestoreEngine.evaluate(policy: noRestorePolicy, telemetry: makeSnapshot(soc: 70, isExternalConnected: false), systemLowPowerModeActive: false)
+        r.expect(nr1.action == .enable, "Unplugging enables LPM with autoRestoreOnAC=false")
+        noRestoreEngine.commit(nr1.updatedMemory)
+        let nr2 = noRestoreEngine.evaluate(policy: noRestorePolicy, telemetry: makeSnapshot(soc: 70, isExternalConnected: true), systemLowPowerModeActive: true)
+        r.expect(nr2.action == .noChange, "autoRestoreOnAC=false leaves LPM on when reconnecting AC")
     }
 
     return r

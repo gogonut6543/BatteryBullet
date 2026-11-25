@@ -7,7 +7,7 @@ import BatteryBulletIntelligence
 
 @main
 struct BatteryBulletCLIMain {
-    static let cliVersion = "1.0.0"
+    static let cliVersion = "2.0.0"
 
     static func main() {
         let rawArgs = Array(CommandLine.arguments.dropFirst())
@@ -84,6 +84,27 @@ struct BatteryBulletCLIMain {
         case "profiles":
             runProfiles(args: subargs, ui: ui, client: client, hardware: hardware, json: parsed.json)
 
+        case "rails":
+            runRails(ui: ui, hardware: hardware, json: parsed.json)
+
+        case "sleep":
+            runSleep(ui: ui, hardware: hardware, json: parsed.json)
+
+        case "devices":
+            runDevices(ui: ui, hardware: hardware, json: parsed.json)
+
+        case "chargers":
+            runChargers(args: subargs, ui: ui, client: client, hardware: hardware, json: parsed.json)
+
+        case "routine":
+            runRoutine(ui: ui, json: parsed.json)
+
+        case "fan":
+            runFan(args: subargs, ui: ui, client: client, hardware: hardware, json: parsed.json)
+
+        case "lowpower", "lpm":
+            runLowPower(args: subargs, ui: ui, client: client, hardware: hardware, json: parsed.json)
+
         case "daemon":
             runDaemon(args: subargs, ui: ui, client: client, json: parsed.json)
 
@@ -148,7 +169,8 @@ struct BatteryBulletCLIMain {
         let (snap, daemonStatus, reachable) = fetchTelemetryAndStatus(client: client, hardware: hardware)
         let engine = AutomationEngine()
         let profiles = engine.loadProfiles()
-        let match = engine.evaluate(profiles: profiles, snapshot: snap)
+        let charger = hardware.currentChargerFingerprint(snapshot: snap)
+        let match = engine.evaluate(profiles: profiles, snapshot: snap, charger: charger)
 
         if json {
             struct StatusPayload: Encodable {
@@ -586,7 +608,8 @@ struct BatteryBulletCLIMain {
         let engine = AutomationEngine()
         let profiles = engine.loadProfiles()
         let (snap, _, _) = fetchTelemetryAndStatus(client: client, hardware: hardware)
-        let match = engine.evaluate(profiles: profiles, snapshot: snap)
+        let charger = hardware.currentChargerFingerprint(snapshot: snap)
+        let match = engine.evaluate(profiles: profiles, snapshot: snap, charger: charger)
 
         if json {
             struct ProfilesPayload: Encodable {
@@ -985,14 +1008,19 @@ struct BatteryBulletCLIMain {
 
     static func printHelp(ui: ANSIFormatter) {
         func cmdRow(_ cmd: String, _ desc: String) -> String {
-            "  " + ui.padRight(ui.whiteBold(cmd), to: 38) + desc
+            "  " + ui.padRight(ui.whiteBold(cmd), to: 42) + desc
         }
         let lines: [String] = [
             ui.orangeBold("TELEMETRY & DIAGNOSTICS") + ui.dim("  (all support --json)"),
             cmdRow("bb status", "Live power flow, SoC, thermals, policy & profile"),
+            cmdRow("bb rails", "Apple Silicon CPU / GPU / ANE / DRAM / Other watts"),
             cmdRow("bb pd", "USB-C PD negotiated rail & PDO voltage matrix"),
             cmdRow("bb cells", "3-cell individual mV balance & ΔmV grade"),
             cmdRow("bb hogs", "Top per-app energy consumers & minutes saved"),
+            cmdRow("bb sleep", "Overnight vampire-drain sessions, DarkWakes & assertions"),
+            cmdRow("bb devices", "Connected AirPods, Magic Keyboard/Mouse & HID batteries"),
+            cmdRow("bb chargers [rename <sig> <name>]", "USB-C charger fingerprints, cable health & profile binds"),
+            cmdRow("bb routine", "Learned unplug routine, pre-charge ETA & pack mΩ"),
             cmdRow("bb health", "Longevity Score, Grade, cycle projection & tips"),
             cmdRow("bb conflicts", "Scan for competing limiters (AlDente, BatFi, batt)"),
             cmdRow("bb profiles [list]", "List Smart Automation profiles & live match"),
@@ -1005,6 +1033,8 @@ struct BatteryBulletCLIMain {
             cmdRow("bb discharge [--to 15-95|stop]", "Active wall-isolation discharge (15% safety floor)"),
             cmdRow("bb pause / bb resume", "Hard pause / resume battery charging"),
             cmdRow("bb led <auto|off|green|amber|sync>", "Control MagSafe connector LED state"),
+            cmdRow("bb fan <status|auto|cool|rpm <N>>", "Inspect or control Cool-Charge acoustic fan curve"),
+            cmdRow("bb lowpower <status|on|off|auto <N%>>", "Configure automatic macOS Low Power Mode on battery"),
             cmdRow("bb calibrate <start|cancel|status>", "Guided 6-phase battery calibration"),
             "",
             ui.orangeBold("DAEMON & OPTIONS"),
@@ -1012,7 +1042,7 @@ struct BatteryBulletCLIMain {
             cmdRow("bb --version / bb help", "Print version or this reference"),
             "  \(ui.muted("Global flags:"))  --json (-j)  ·  --no-color  ·  --socket <path>"
         ]
-        print(ui.panel(title: "BB // BATTERYBULLET PRECISION CLI", badge: ui.badge("v\(cliVersion)", style: .orange), lines: lines, width: 82))
+        print(ui.panel(title: "BB // BATTERYBULLET PRECISION CLI", badge: ui.badge("v\(cliVersion)", style: .orange), lines: lines, width: 88))
     }
 
     static func locateDaemonBinary(explicit: URL?) -> URL? {

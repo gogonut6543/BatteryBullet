@@ -16,6 +16,7 @@ import Foundation
 struct Config {
     var outputICNS: String?
     var previewPNG: String?
+    var previewSize: Int = 1024
     var iconsetDir: String?
 }
 
@@ -41,6 +42,14 @@ func parseArgs() -> Config {
                 fputs("error: missing value for --preview-png\n", stderr)
                 exit(1)
             }
+        case "--preview-size":
+            if i + 1 < args.count, let sz = Int(args[i + 1]), sz >= 16, sz <= 2048 {
+                config.previewSize = sz
+                i += 2
+            } else {
+                fputs("error: --preview-size requires an integer between 16 and 2048\n", stderr)
+                exit(1)
+            }
         case "--iconset-dir":
             if i + 1 < args.count {
                 config.iconsetDir = args[i + 1]
@@ -51,7 +60,7 @@ func parseArgs() -> Config {
             }
         case "--help", "-h":
             print("""
-            Usage: swift Resources/generate_icon.swift --output <BatteryBullet.icns> [--preview-png <icon-1024.png>] [--iconset-dir <dir>]
+            Usage: swift Resources/generate_icon.swift [--output <BatteryBullet.icns>] [--preview-png <icon.png>] [--preview-size <px>] [--iconset-dir <dir>]
             """)
             exit(0)
         default:
@@ -734,8 +743,8 @@ func bitmap(for size: Int) -> NSBitmapImageRep {
 do {
     if let previewPath = config.previewPNG {
         let previewURL = URL(fileURLWithPath: previewPath)
-        try writePNG(bitmap(for: 1024), to: previewURL)
-        print("Wrote 1024x1024 preview PNG: \(previewURL.path)")
+        try writePNG(bitmap(for: config.previewSize), to: previewURL)
+        print("Wrote \(config.previewSize)x\(config.previewSize) preview PNG: \(previewURL.path)")
     }
 
     if let outputICNS = config.outputICNS {

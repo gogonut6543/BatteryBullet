@@ -108,6 +108,16 @@ public final class LocalNativeControl: @unchecked Sendable {
 
         case .cancelCalibration:
             return DaemonResponse(ok: true, message: "No calibration running", status: status())
+
+        case .setFanControl(let config):
+            return config.enabled
+                ? unsupported("Cool-Charge fan control")
+                : DaemonResponse(ok: true, message: "Cool-Charge fan control is off", status: status())
+
+        case .setLowPowerPolicy(let policy):
+            return policy.autoEnableOnBattery
+                ? unsupported("Automatic Low Power Mode")
+                : DaemonResponse(ok: true, message: "Auto Low Power Mode is off", status: status())
         }
     }
 

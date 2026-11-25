@@ -123,10 +123,12 @@ struct BatteryBulletDaemonMain {
 
         if options.restoreHardwareOnly {
             let hw = SMCHardwareController()
+            let fan = SMCFanController()
+            _ = fan.restoreAutoFan()
             _ = hw.setAdapterDisabled(false)
             _ = hw.setChargingInhibited(false)
             _ = hw.setMagSafeLED(.auto, isCharging: false, isHolding: false, isDischarging: false)
-            DaemonLog.info("Hardware restored to normal macOS charging and MagSafe LED auto")
+            DaemonLog.info("Hardware restored to automatic fan control, normal macOS charging, and MagSafe LED auto")
             exit(0)
         }
 

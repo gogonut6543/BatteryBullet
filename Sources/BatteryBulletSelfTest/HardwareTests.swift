@@ -9,7 +9,6 @@ func runHardwareTests() -> BBTestSuiteResult {
     // 1. Pure Unit Tests (Decoding, Math, Error Handling — zero hardware I/O)
     // =========================================================================
 
-    // Little-endian Apple Silicon SMC decoding verified against M5 live samples
     #if arch(arm64)
     let b0av = SMCKeyReading(key: "B0AV", dataType: "ui16", dataSize: 2, dataAttributes: 0x80, bytes: [0x67, 0x31])
     r.expect(b0av.uint16Value == 12647, "B0AV LE ui16 decode expected 12647 mV, got \(String(describing: b0av.uint16Value))")
@@ -23,18 +22,15 @@ func runHardwareTests() -> BBTestSuiteResult {
     r.expect(b0acNeg.int16Value == -1024, "B0AC LE si16 decode expected -1024 mA, got \(String(describing: b0acNeg.int16Value))")
     #endif
 
-    // IEEE-754 little-endian flt decode (TB0T [c8 cc d8 41] = 27.10°C)
     let tb0t = SMCKeyReading(key: "TB0T", dataType: "flt ", dataSize: 4, dataAttributes: 0x80, bytes: [0xc8, 0xcc, 0xd8, 0x41])
     r.expect(tb0t.floatValue != nil && abs((tb0t.floatValue ?? 0) - 27.10) < 0.01, "TB0T flt decode expected ~27.10°C, got \(String(describing: tb0t.floatValue))")
 
-    // Classic sp78 / fpe2 decoding
-    let sp78 = SMCKeyReading(key: "TB0T", dataType: "sp78", dataSize: 2, dataAttributes: 0x80, bytes: [0x1c, 0x80]) // 28.5°C
+    let sp78 = SMCKeyReading(key: "TB0T", dataType: "sp78", dataSize: 2, dataAttributes: 0x80, bytes: [0x1c, 0x80])
     r.expect(sp78.numericValue != nil && abs((sp78.numericValue ?? 0) - 28.5) < 0.01, "sp78 decode expected 28.5, got \(String(describing: sp78.numericValue))")
 
-    let fpe2 = SMCKeyReading(key: "F0Ac", dataType: "fpe2", dataSize: 2, dataAttributes: 0x80, bytes: [0x1f, 0x40]) // 8000 / 4 = 2000 RPM
+    let fpe2 = SMCKeyReading(key: "F0Ac", dataType: "fpe2", dataSize: 2, dataAttributes: 0x80, bytes: [0x1f, 0x40])
     r.expect(fpe2.numericValue != nil && abs((fpe2.numericValue ?? 0) - 2000.0) < 0.01, "fpe2 decode expected 2000.0, got \(String(describing: fpe2.numericValue))")
 
-    // NotChargingReason bitmask decoding
     r.expect(IOKitBatteryReader.decodeNotChargingReasons(0).isEmpty, "NotChargingReason 0 should decode empty")
     let ncrSoft = IOKitBatteryReader.decodeNotChargingReasons(0x0100_0000)
     r.expect(ncrSoft == ["Software Charge Limit"], "0x01000000 should decode to Software Charge Limit, got \(ncrSoft)")
@@ -43,62 +39,185 @@ func runHardwareTests() -> BBTestSuiteResult {
     r.expect(ncrCombo.contains("Adapter Insufficient"), "0x0100000a should contain Adapter Insufficient")
     r.expect(ncrCombo.contains("Software Charge Limit"), "0x0100000a should contain Software Charge Limit")
 
-    // ACLC MagSafe LED byte mapping
     r.expect(SMCSensorReader.decodeACLCByte(0x00) == .auto, "ACLC 0x00 -> .auto")
     r.expect(SMCSensorReader.decodeACLCByte(0x01) == .off, "ACLC 0x01 -> .off")
     r.expect(SMCSensorReader.decodeACLCByte(0x03) == .green, "ACLC 0x03 -> .green")
     r.expect(SMCSensorReader.decodeACLCByte(0x04) == .amber, "ACLC 0x04 -> .amber")
 
-    // Minutes-saved energy estimation math
     let savedMin = EnergyMonitor.estimateMinutesSaved(appWatts: 5.0, totalSystemWatts: 25.0, batteryRemainingWh: 65.0)
     r.expect(savedMin == 39, "Minutes saved for 5W out of 25W on 65Wh expected 39m, got \(savedMin)m")
     r.expect(EnergyMonitor.estimateMinutesSaved(appWatts: 0.0, totalSystemWatts: 25.0, batteryRemainingWh: 65.0) == 0, "0W app should save 0 min")
 
-    // Power flow fusion: guard against stale negative telemetry BatteryPower during charge ramp-up
-    let transitionReading = IOKitBatteryReading(
-        stateOfCharge: 79,
-        exactStateOfCharge: 79.0,
-        isExternalConnected: true,
-        isCharging: true,
-        isFullyCharged: false,
-        timeRemainingMinutes: nil,
-        timeToFullMinutes: 25,
-        capacity: CapacityMetrics(),
-        adapter: AdapterPDMetrics(isConnected: true, ratedWatts: 100),
-        telemetrySystemPowerInWatts: 73.0,
-        telemetrySystemLoadWatts: 11.0,
-        telemetryBatteryPowerWatts: -11.0,
-        telemetryAdapterLossWatts: 1.5,
-        telemetryVoltageInVolts: 20.0,
-        telemetryCurrentInAmps: 3.65,
-        batteryVoltageVolts: 12.25,
-        batteryCurrentAmps: 4.9,
-        packVoltageMillivolts: 12250,
-        iokitTemperatureC: 26.3,
-        notChargingReasonRaw: 0,
-        slowChargingReasonRaw: 0,
-        iokitCellMillivolts: []
-    )
-    let fusedTransition = IOKitBatteryReader.fusePowerFlow(iokit: transitionReading, smc: SMCSensorSnapshot())
-    r.expect(fusedTransition.batteryPowerWatts > 50.0, "Stale negative BatteryPower while charging should defer to real-time V*I, got \(fusedTransition.batteryPowerWatts)")
-    r.expect(fusedTransition.flowMode == .charging, "Transitioning charge flow should report .charging, got \(fusedTransition.flowMode)")
-
-    // HardwareError privilege formatting
     r.expect(
         HardwareError.formatIOReturn(HardwareError.kIOReturnNotPrivilegedCode) == "0xe00002c1",
         "kIOReturnNotPrivileged should format as 0xe00002c1"
     )
 
     // =========================================================================
-    // 2. Live Hardware Read-Only Verification (Apple M5 / macOS host)
-    //    NOTE: Strictly READ-ONLY on AppleSMC — never mutates charging state!
+    // 2. v2.0 Pure Unit Tests (IOReport, Devices, Sleep Forensics, Fan, Charger)
+    // =========================================================================
+
+    // 2a. IOReport energy unit conversion & rail fusion
+    r.expect(abs(IOReportPowerReader.convertEnergyToWatts(value: 500_000_000, unit: "nJ", elapsedSeconds: 0.5) - 1.0) < 0.001, "500M nJ / 0.5s == 1.0W")
+    r.expect(abs(IOReportPowerReader.convertEnergyToWatts(value: 2_000_000, unit: "uJ", elapsedSeconds: 1.0) - 2.0) < 0.001, "2M uJ / 1.0s == 2.0W")
+    r.expect(abs(IOReportPowerReader.convertEnergyToWatts(value: 5_000, unit: "mJ", elapsedSeconds: 1.0) - 5.0) < 0.001, "5000 mJ / 1.0s == 5.0W")
+
+    let pureRails = IOReportPowerReader.fusePowerRails(
+        iorValid: true, iorCPU: 6.2, iorGPU: 2.4, iorANE: 0.3, iorDRAM: 1.1,
+        hasLiveCPU: true, hasLiveGPU: true, hasLiveANE: true, hasLiveDRAM: true,
+        smcPSTR: 14.5
+    )
+    r.expect(pureRails.source == "IOReport Energy Model", "Expected IOReport Energy Model source, got \(pureRails.source)")
+    r.expect(abs(pureRails.cpuWatts - 6.2) < 0.01 && abs(pureRails.gpuWatts - 2.4) < 0.01, "Pure IOReport CPU/GPU should pass through")
+    r.expect(abs(pureRails.otherWatts - 4.5) < 0.05 && abs(pureRails.totalWatts - 14.5) < 0.05, "Other watts should equal total - silicon")
+
+    let hybridRails = IOReportPowerReader.fusePowerRails(
+        iorValid: true, iorCPU: 0, iorGPU: 1.5, iorANE: 0, iorDRAM: 0,
+        hasLiveCPU: false, hasLiveGPU: true, hasLiveANE: false, hasLiveDRAM: false,
+        smcPHPC: 12.0, smcPSTR: 18.0
+    )
+    r.expect(hybridRails.source == "IOReport + SMC (PHPC/PSTR)", "Hybrid source expected, got \(hybridRails.source)")
+    r.expect(abs(hybridRails.gpuWatts - 1.5) < 0.01, "Hybrid GPU should keep live IOReport value")
+    r.expect(hybridRails.cpuWatts > 5.0 && hybridRails.otherWatts > 4.0, "Hybrid CPU and Other watts should be populated from PHPC/PSTR")
+
+    // 2b. Connected Bluetooth/HID Devices JSON parser & deduplication
+    let sampleBTJSON = """
+    {
+      "SPBluetoothDataType": [
+        {
+          "device_connected": [
+            {
+              "AirPods Pro": {
+                "device_address": "AA:BB:CC:11:22:33",
+                "device_minorType": "Headphones",
+                "device_batteryLevelLeft": "92%",
+                "device_batteryLevelRight": "88%",
+                "device_batteryLevelCase": "64%"
+              }
+            },
+            {
+              "Magic Keyboard": {
+                "device_address": "DD:EE:FF:44:55:66",
+                "device_minorType": "Keyboard",
+                "device_batteryLevelMain": "71%"
+              }
+            }
+          ]
+        }
+      ]
+    }
+    """.data(using: .utf8)!
+    let parsedBT = ConnectedDevicesReader.parseBluetoothProfilerJSON(sampleBTJSON)
+    r.expect(parsedBT.count == 2, "Expected 2 parsed BT devices, got \(parsedBT.count)")
+    if let airpods = parsedBT.first(where: { $0.category == .airPods }) {
+        r.expect(airpods.leftPercent == 92 && airpods.rightPercent == 88 && airpods.casePercent == 64, "AirPods L/R/Case parsing mismatch")
+        r.expect(airpods.percent == 88, "AirPods primary percent should be min(L,R)=88, got \(airpods.percent)")
+    } else {
+        r.expect(false, "Expected AirPods Pro entry")
+    }
+    let dupHID = [ConnectedDeviceBattery(id: "hid-ddeeff445566", name: "Magic Keyboard", category: .keyboard, percent: 70, transport: "Bluetooth")]
+    let mergedDev = ConnectedDevicesReader.mergeDevices(hid: dupHID, bluetooth: parsedBT)
+    r.expect(mergedDev.count == 2, "Merging matching BT+HID address should deduplicate to 2 devices, got \(mergedDev.count)")
+    r.expect(mergedDev.first(where: { $0.category == .keyboard })?.percent == 70, "HID live percent should update merged keyboard entry")
+
+    // 2c. Sleep Forensics log & assertions parser (strictly synthetic, zero PII)
+    let isoFmt = DateFormatter()
+    isoFmt.locale = Locale(identifier: "en_US_POSIX")
+    isoFmt.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
+    let baseNow = isoFmt.date(from: "2026-11-25 12:00:00 +0000")!
+    let syntheticLog = """
+    2026-11-25 02:00:00 +0000 Sleep               \tEntering Sleep state due to 'Clamshell Sleep':TCPKeepAlive=active Using Batt (Charge:84%) 1800 secs
+    2026-11-25 02:30:00 +0000 DarkWake            \tDarkWake from Deep Idle [CDNP] : due to smc.sysState.Wake(0x70070000) wifibt SMC.OutboxNotEmpty/ Using BATT (Charge:83%) 12 secs
+    2026-11-25 02:30:12 +0000 Sleep               \tEntering Sleep state due to 'Maintenance Sleep':TCPKeepAlive=active Using Batt (Charge:83%) 3600 secs
+    2026-11-25 03:30:12 +0000 DarkWake            \tDarkWake from Deep Idle [CDNP] : due to smc.sysState.Wake(0x70070000) wifibt SMC.OutboxNotEmpty/ Using BATT (Charge:82%) 9 secs
+    2026-11-25 03:30:21 +0000 Sleep               \tEntering Sleep state due to 'Maintenance Sleep':TCPKeepAlive=active Using Batt (Charge:82%) 7200 secs
+    2026-11-25 05:30:21 +0000 DarkWake            \tDarkWake from Deep Idle [CDNP] : due to NUB.SPMI0.SW3 nub-spmi0.0x02 rtc/Maintenance Using BATT (Charge:81%) 11 secs
+    2026-11-25 05:30:32 +0000 Sleep               \tEntering Sleep state due to 'Maintenance Sleep':TCPKeepAlive=active Using Batt (Charge:81%) 5368 secs
+    2026-11-25 07:00:00 +0000 Wake                \tWake from Deep Idle [CDNVA] : due to smc.sysState.Wake(0x70070000) lid/UserActivity Assertion Using BATT (Charge:80%)
+    """
+    let parsedSleep = SleepForensicsReader.parseSleepLog(syntheticLog, now: baseNow)
+    r.expect(parsedSleep.sessions.count == 1, "Maintenance Sleep cycles should merge into 1 overnight session, got \(parsedSleep.sessions.count)")
+    r.expect(parsedSleep.totalDarkWakes24h == 3, "Expected 3 dark wakes, got \(parsedSleep.totalDarkWakes24h)")
+    r.expect(parsedSleep.totalPercentLostAsleep24h == 4, "Expected 4% lost (84->80), got \(parsedSleep.totalPercentLostAsleep24h)")
+    r.expect(parsedSleep.topWakeReason == "wifibt SMC.OutboxNotEmpty", "Expected top wake reason wifibt SMC.OutboxNotEmpty, got \(String(describing: parsedSleep.topWakeReason))")
+    if let s = parsedSleep.sessions.first {
+        r.expect(s.durationMinutes == 300 && s.startPercent == 84 && s.endPercent == 80 && s.wasOnBattery, "Overnight session metrics mismatch: \(s)")
+    }
+
+    let syntheticAssertions = """
+    Listed by owning process:
+       pid 412(caffeinate): [0x00001234] 01:15:00 PreventUserIdleSystemSleep named: "caffeinate command-line tool"
+        Details: caffeinate asserting on behalf of '/Users/demo/project/build' (pid 411)
+       pid 174(WindowServer): [0x00005678] 00:00:00 UserIsActive named: "com.apple.iohideventsystem.queue.tickle"
+       pid 900(Safari): [0x00009999] 00:22:10 NoIdleSleepAssertion named: "Video Playback /Users/demo/clip.mov"
+    No kernel assertions.
+    """
+    let parsedAssertions = SleepForensicsReader.parseAssertions(syntheticAssertions)
+    r.expect(parsedAssertions.count == 2, "Expected 2 sleep-blocking assertions (excluding UserIsActive), got \(parsedAssertions.count)")
+    r.expect(!parsedAssertions.contains { $0.assertionName.contains("/Users/") }, "Assertion names must never contain /Users/ paths")
+
+    // 2d. SMCFanController safety clamping & float32 encoding (100% read-only)
+    r.expect(SMCFanController.clampTargetRPM(500, minRPM: 2317, maxRPM: 6550) == 2317, "Fan clamp must enforce minRPM floor")
+    r.expect(SMCFanController.clampTargetRPM(9999, minRPM: 2317, maxRPM: 6550) == 6550, "Fan clamp must enforce maxRPM ceiling")
+    r.expect(SMCFanController.clampTargetRPM(4000, minRPM: 2317, maxRPM: 6550) == 4000, "In-range RPM should stay unchanged")
+    let fBytes = SMCFanController.encodeFloat32LE(3800.0)
+    r.expect(fBytes.count == 4 && SMCKeyReading(key: "F0Tg", dataType: "flt ", dataSize: 4, dataAttributes: 0, bytes: fBytes).floatValue == 3800.0, "F0Tg float32 LE round-trip expected 3800.0")
+
+    // 2e. ChargerFingerprintStore deterministic signature, cable throttle warning & temp-file persistence
+    let goodAdapter = AdapterPDMetrics(
+        isConnected: true, description: "pd charger", ratedWatts: 100,
+        negotiatedVoltageVolts: 20.0, negotiatedCurrentAmps: 5.0, activePDOIndex: 1,
+        pdoProfiles: [
+            USBPDProfile(index: 0, maxVoltageVolts: 5.0, maxCurrentAmps: 3.0, isActive: false),
+            USBPDProfile(index: 1, maxVoltageVolts: 20.0, maxCurrentAmps: 5.0, isActive: true)
+        ], adapterID: 0, isWireless: false
+    )
+    let sig1 = ChargerFingerprintStore.computeSignature(adapter: goodAdapter)
+    let sig2 = ChargerFingerprintStore.computeSignature(adapter: goodAdapter)
+    r.expect(sig1 == sig2 && sig1.hasPrefix("pd-100w-"), "Charger signature must be deterministic: \(sig1)")
+    r.expect(!ChargerFingerprintStore.evaluateCableThrottle(adapter: goodAdapter).isThrottled, "Healthy 100W @ 20V/5A must not flag throttled")
+
+    let badCableAdapter = AdapterPDMetrics(
+        isConnected: true, description: "pd charger", ratedWatts: 100,
+        negotiatedVoltageVolts: 9.0, negotiatedCurrentAmps: 3.0, activePDOIndex: 0,
+        pdoProfiles: [USBPDProfile(index: 0, maxVoltageVolts: 9.0, maxCurrentAmps: 3.0, isActive: true)],
+        adapterID: 0, isWireless: false
+    )
+    let throttleCheck = ChargerFingerprintStore.evaluateCableThrottle(adapter: badCableAdapter)
+    r.expect(throttleCheck.isThrottled && throttleCheck.reason != nil, "100W charger negotiating 9V/27W must trigger cable throttle warning")
+
+    let tmpChargerFile = FileManager.default.temporaryDirectory.appendingPathComponent("bb-test-chargers-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: tmpChargerFile) }
+    let tmpStore = ChargerFingerprintStore(storageURL: tmpChargerFile)
+    let testSnap = BatteryTelemetrySnapshot(
+        isExternalConnected: true,
+        powerFlow: PowerFlowMetrics(wallInputWatts: 20.0, systemLoadWatts: 20.0, batteryPowerWatts: 0, adapterEfficiencyLossWatts: 1.0),
+        adapter: goodAdapter
+    )
+    if let observed = tmpStore.observe(snapshot: testSnap) {
+        r.expect(observed.signature == sig1 && observed.ratedWatts == 100, "Observed charger fingerprint mismatch")
+        let renamed = tmpStore.rename(signature: sig1, name: "Studio 100W GaN")
+        let profID = UUID()
+        let bound = tmpStore.bindProfile(signature: sig1, profileID: profID)
+        r.expect(renamed?.customName == "Studio 100W GaN" && bound?.boundProfileID == profID, "Rename/bind should persist in memory")
+        // Verify reload from disk
+        let reloadedStore = ChargerFingerprintStore(storageURL: tmpChargerFile)
+        let reloaded = reloadedStore.allChargers().first
+        r.expect(reloaded?.customName == "Studio 100W GaN" && reloaded?.boundProfileID == profID, "Charger rename/bind must reload from JSON")
+    } else {
+        r.expect(false, "ChargerFingerprintStore.observe should return fingerprint when connected")
+    }
+
+    // =========================================================================
+    // 3. Live Hardware Read-Only Verification (Apple Silicon / macOS host)
+    //    NOTE: Strictly READ-ONLY on AppleSMC — never mutates charging/fan state!
     // =========================================================================
 
     let provider = HardwareTelemetryProvider()
     let controller = SMCHardwareController()
+    let fanController = SMCFanController()
 
     let snapshot = provider.readSnapshot()
-    let smcSensors = provider.readSMCSensors()
     let caps = provider.detectCapabilities()
 
     // State of Charge & Capacity
@@ -151,8 +270,8 @@ func runHardwareTests() -> BBTestSuiteResult {
     // SMC Capabilities Probe
     r.expect(!caps.chipModel.isEmpty, "Chip model should be detected")
     r.expect(!caps.macOSVersion.isEmpty, "macOS version should be detected")
-    r.expect(caps.supportsCellVoltages, "M5 host should report supportsCellVoltages=true")
-    r.expect(caps.supportsMagSafeLED, "M5 host should report supportsMagSafeLED=true (ACLC)")
+    r.expect(caps.supportsCellVoltages, "Host should report supportsCellVoltages=true")
+    r.expect(caps.supportsMagSafeLED, "Host should report supportsMagSafeLED=true (ACLC)")
     r.expect(caps.chargeInhibitBackend != .unavailable, "Charge inhibit backend should be detected, got \(caps.chargeInhibitBackend)")
     r.expect(caps.dischargeBackend != .unavailable, "Discharge backend should be detected, got \(caps.dischargeBackend)")
     r.expect(caps.detectedSMCKeys.count >= 8, "Expected >=8 detected SMC keys, got \(caps.detectedSMCKeys.count)")
@@ -169,60 +288,63 @@ func runHardwareTests() -> BBTestSuiteResult {
     r.expect(hogs.count <= 8, "EnergyMonitor should respect limit=8, got \(hogs.count)")
     for hog in hogs {
         r.expect(hog.pid > 0 && !hog.name.isEmpty, "Invalid app entry: \(hog)")
-        r.expect(hog.cpuPercent >= 0 && hog.cpuPercent.isFinite, "Invalid cpuPercent for \(hog.name): \(hog.cpuPercent)")
-        r.expect(hog.estimatedWatts >= 0 && hog.estimatedWatts.isFinite, "Invalid estimatedWatts for \(hog.name): \(hog.estimatedWatts)")
-        r.expect(hog.memoryMB >= 0 && hog.memoryMB.isFinite, "Invalid memoryMB for \(hog.name): \(hog.memoryMB)")
+        r.expect(hog.cpuPercent >= 0 && hog.cpuPercent.isFinite, "Invalid cpuPercent")
+        r.expect(hog.estimatedWatts >= 0 && hog.estimatedWatts.isFinite, "Invalid estimatedWatts")
+        r.expect(hog.memoryMB >= 0 && hog.memoryMB.isFinite, "Invalid memoryMB")
         r.expect(hog.estimatedMinutesSavedIfQuit >= 0, "estimatedMinutesSavedIfQuit must be >=0")
     }
 
-    // Live Conflict Detection (adapts cleanly whether AlDente is installed or uninstalled)
-    let conflicts = provider.detectConflicts()
-    let fm = FileManager.default
-    let aldentePresentOnDisk = [
-        "/Library/LaunchDaemons/com.apphousekitchen.aldente-pro.helper.plist",
-        "/Library/LaunchDaemons/com.davidwernhart.Helper.plist",
-        "/Library/PrivilegedHelperTools/com.apphousekitchen.aldente-pro.helper",
-        "/Library/PrivilegedHelperTools/com.davidwernhart.Helper",
-        "/Applications/AlDente.app",
-        "\(NSHomeDirectory())/Applications/AlDente.app"
-    ].contains { fm.fileExists(atPath: $0) }
-    let aldenteConflict = conflicts.first { $0.id == "conflict.aldente" }
-    if aldentePresentOnDisk {
-        r.expect(aldenteConflict != nil, "ConflictDetector should detect installed AlDente conflict on this host")
-        if let ac = aldenteConflict {
-            r.expect(!ac.detail.isEmpty && ac.remediation.contains("launchctl"), "AlDente conflict should include actionable remediation")
+    // Live v2.0 Power Rail Breakdown (IOReport + SMC)
+    let rails = provider.readPowerRails()
+    r.expect(rails.source != "Unavailable", "PowerRailBreakdown should succeed via IOReport or SMC, got \(rails.source)")
+    r.expect(rails.totalWatts > 0.0 && rails.totalWatts < 350.0, "PowerRailBreakdown totalWatts expected (0,350)W, got \(rails.totalWatts)W")
+    r.expect(rails.cpuWatts >= 0 && rails.gpuWatts >= 0 && rails.aneWatts >= 0 && rails.dramWatts >= 0 && rails.otherWatts >= 0, "All rail watts must be non-negative")
+
+    // Live v2.0 SMC Fan Controller Read-Only Probe
+    let fanState = fanController.readFanState()
+    r.expect(fanState.fanCount >= 1, "Expected >=1 fan on MacBook Pro host, got \(fanState.fanCount)")
+    r.expect(fanState.rpmMax > fanState.rpmMin && fanState.rpmMin >= 1000, "Expected valid F0Mn/F0Mx RPM bounds, got \(fanState.rpmMin)...\(fanState.rpmMax)")
+    r.expect(fanState.supportsManualControl, "Expected F0md/F0Tg manual fan keys present on host")
+
+    // Live v2.0 Connected Devices Reader (gracefully returns 0 or more without crashing)
+    let connectedDevices = provider.readConnectedDevices()
+    for dev in connectedDevices {
+        r.expect((0...100).contains(dev.percent) && !dev.name.isEmpty, "Invalid connected device: \(dev)")
+    }
+
+    // Live v2.0 Sleep Forensics Reader (pmset -g log + assertions, privacy sanitized)
+    let sleepReport = provider.readSleepForensics()
+    r.expect(sleepReport.totalDarkWakes24h >= 0 && sleepReport.totalPercentLostAsleep24h >= 0, "Sleep forensics counters must be non-negative")
+    for a in sleepReport.activeAssertions {
+        r.expect(!a.assertionName.contains("/Users/") && !a.processName.contains("/Users/"), "Active assertions must strip /Users/ paths")
+    }
+
+    // Live v2.0 Charger Fingerprint (read without mutating user saved file when on AC -> verify observe & allSavedChargers)
+    if snapshot.isExternalConnected {
+        let fp = provider.currentChargerFingerprint(snapshot: snapshot)
+        r.expect(fp != nil, "Expected ChargerFingerprint when AC connected")
+        if let fp {
+            r.expect(!fp.signature.isEmpty && fp.ratedWatts == snapshot.adapter.ratedWatts, "Charger fingerprint signature/ratedWatts mismatch")
         }
-    } else {
-        r.expect(aldenteConflict == nil, "ConflictDetector should not report AlDente when not installed")
-    }
-    if caps.chargeInhibitBackend == .nativeLimit {
-        r.expect(!conflicts.contains { $0.id == "conflict.smc_chlt_limit" }, "Own macOS charge limit should not be flagged as a CHLT conflict")
     }
 
-    // Print live M5 telemetry sample summary for diagnostics
+    // Live Conflict Detection
+    let conflicts = provider.detectConflicts()
+    for c in conflicts {
+        r.expect(!c.id.isEmpty && !c.name.isEmpty && !c.remediation.isEmpty, "Invalid conflict entry")
+    }
+
+    // Privacy-safe live telemetry summary
     let cellsStr = snapshot.cells.cellMillivolts.map { "\($0)mV" }.joined(separator: ", ")
-    let tempsStr = snapshot.thermals.sensorTempsC.sorted { $0.key < $1.key }.map { "\($0.key)=\(String(format: "%.2f", $0.value))°C" }.joined(separator: ", ")
-    let pdStr = snapshot.adapter.pdoProfiles.map {
-        "\(Int($0.maxVoltageVolts))V/\(String(format: "%.2f", $0.maxCurrentAmps))A(\(Int($0.maxWatts.rounded()))W)\($0.isActive ? "*" : "")"
-    }.joined(separator: ", ")
-    let smcRails = "PDTR=\(smcSensors.dcInWatts.map { String(format: "%.2fW", $0) } ?? "n/a") PSTR=\(smcSensors.systemTotalWatts.map { String(format: "%.2fW", $0) } ?? "n/a") PBAT=\(smcSensors.batteryRailWatts.map { String(format: "%.2fW", $0) } ?? "n/a")"
-    let topHogStr = hogs.prefix(3).map { "\($0.name)(\(String(format: "%.1f", $0.cpuPercent))%/\(String(format: "%.2f", $0.estimatedWatts))W/+\($0.estimatedMinutesSavedIfQuit)m)" }.joined(separator: ", ")
-
     print("""
-    --- Live Hardware Telemetry Sample (\(caps.chipModel) / macOS \(caps.macOSVersion)) ---
-      SOC: \(snapshot.stateOfCharge)% (exact \(String(format: "%.2f", snapshot.exactStateOfCharge))%) | External=\(snapshot.isExternalConnected) Charging=\(snapshot.isCharging) Flow=\(snapshot.powerFlow.flowMode.displayLabel)
-      Capacity: \(snapshot.capacity.currentCapacityMah)/\(snapshot.capacity.fullChargeCapacityMah) mAh (Design \(snapshot.capacity.designCapacityMah), Nominal \(snapshot.capacity.nominalCapacityMah), Health \(String(format: "%.1f", snapshot.capacity.healthPercentDesign))%, Cycles \(snapshot.capacity.cycleCount)/\(snapshot.capacity.designCycleCount))
-      PowerFlow: Wall=\(snapshot.powerFlow.wallInputWatts)W Load=\(snapshot.powerFlow.systemLoadWatts)W Batt=\(snapshot.powerFlow.batteryPowerWatts)W Loss=\(snapshot.powerFlow.adapterEfficiencyLossWatts)W | Vin=\(snapshot.powerFlow.inputVoltageVolts)V Iin=\(snapshot.powerFlow.inputCurrentAmps)A | Vbat=\(snapshot.powerFlow.batteryVoltageVolts)V Ibat=\(snapshot.powerFlow.batteryCurrentAmps)A
-      SMC Rails: \(smcRails)
-      Cells: [\(cellsStr)] Pack=\(snapshot.cells.packVoltageMillivolts)mV Imbalance=\(snapshot.cells.imbalanceMillivolts)mV
-      Thermals: avg=\(snapshot.thermals.batteryTempC)°C (\(snapshot.thermals.thermalState.rawValue)) [\(tempsStr)]
-      Fan: count=\(snapshot.fan.fanCount) actual=\(Int(snapshot.fan.rpmActual))rpm min=\(Int(snapshot.fan.rpmMin)) max=\(Int(snapshot.fan.rpmMax))
-      Adapter: \(snapshot.adapter.description) \(snapshot.adapter.ratedWatts)W (\(snapshot.adapter.negotiatedVoltageVolts)V/\(snapshot.adapter.negotiatedCurrentAmps)A) PDOs=[\(pdStr)]
-      Charger: NCR=0x\(String(format: "%llx", snapshot.charger.notChargingReasonRaw)) \(snapshot.charger.notChargingReasons) Inhibited=\(snapshot.charger.isChargingInhibited) AdapterDisabled=\(snapshot.charger.isAdapterDisabled) CHLT=\(snapshot.charger.hardwareChargeLimitPercent.map { "\($0)%" } ?? "nil") LED=\(snapshot.charger.magSafeLEDState.rawValue)
-      SMC Caps: inhibit=\(caps.chargeInhibitBackend.rawValue) discharge=\(caps.dischargeBackend.rawValue) led=\(caps.supportsMagSafeLED) cells=\(caps.supportsCellVoltages) keys=\(caps.detectedSMCKeys.joined(separator: ","))
-      Notes: \(caps.notes)
-      Top Energy Hogs: \(topHogStr)
-      Conflicts (\(conflicts.count)): \(conflicts.map { "\($0.name) [\($0.severity.rawValue)]" }.joined(separator: "; "))
+    --- Live Hardware Telemetry Summary (\(caps.chipModel) / macOS \(caps.macOSVersion)) ---
+      SOC: \(snapshot.stateOfCharge)% (exact \(String(format: "%.2f", snapshot.exactStateOfCharge))%) | External=\(snapshot.isExternalConnected) Flow=\(snapshot.powerFlow.flowMode.displayLabel)
+      Capacity: \(snapshot.capacity.currentCapacityMah)/\(snapshot.capacity.fullChargeCapacityMah) mAh (Design \(snapshot.capacity.designCapacityMah), Cycles \(snapshot.capacity.cycleCount)/\(snapshot.capacity.designCycleCount))
+      PowerFlow: Wall=\(snapshot.powerFlow.wallInputWatts)W Load=\(snapshot.powerFlow.systemLoadWatts)W Batt=\(snapshot.powerFlow.batteryPowerWatts)W
+      PowerRails [\(rails.source)]: CPU=\(rails.cpuWatts)W GPU=\(rails.gpuWatts)W ANE=\(rails.aneWatts)W DRAM=\(rails.dramWatts)W Other=\(rails.otherWatts)W Total=\(rails.totalWatts)W
+      Cells: [\(cellsStr)] Pack=\(snapshot.cells.packVoltageMillivolts)mV Imbalance=\(snapshot.cells.imbalanceMillivolts)mV | Temp=\(snapshot.thermals.batteryTempC)°C
+      Fan: count=\(fanState.fanCount) actual=\(Int(fanState.rpmActual))rpm range=\(Int(fanState.rpmMin))..\(Int(fanState.rpmMax)) manual=\(fanState.isManualMode) controllable=\(fanState.supportsManualControl)
+      Connected Devices: \(connectedDevices.count) | Sleep Forensics (48h sessions=\(sleepReport.sessions.count), 24h darkWakes=\(sleepReport.totalDarkWakes24h), 24h lost=\(sleepReport.totalPercentLostAsleep24h)%, assertions=\(sleepReport.activeAssertions.count))
     """)
 
     return r

@@ -2,13 +2,18 @@ import Foundation
 import BatteryBulletCore
 
 /// Primary entry point combining AppleSmartBattery IOKit telemetry, AppleSMC sensors,
-/// adaptive SMC capabilities, live per-app energy monitoring, and conflict detection.
+/// adaptive SMC capabilities, live per-app energy monitoring, conflict detection,
+/// IOReport power rails, Bluetooth/HID device batteries, sleep forensics, and charger fingerprinting.
 public final class HardwareTelemetryProvider: @unchecked Sendable {
     private let iokitReader: IOKitBatteryReader
     private let smcReader: SMCSensorReader
     private let smcController: SMCHardwareController
     private let energyMonitor: EnergyMonitor
     private let conflictDetector: ConflictDetector
+    private let powerRailReader: IOReportPowerReader
+    private let connectedDevicesReader: ConnectedDevicesReader
+    private let sleepForensicsReader: SleepForensicsReader
+    private let chargerStore: ChargerFingerprintStore
 
     public init() {
         let conn = SMCConnection.shared
@@ -19,6 +24,10 @@ public final class HardwareTelemetryProvider: @unchecked Sendable {
         self.smcController = controller
         self.energyMonitor = EnergyMonitor()
         self.conflictDetector = ConflictDetector(smcController: controller, iokitReader: iokit)
+        self.powerRailReader = IOReportPowerReader(connection: conn)
+        self.connectedDevicesReader = ConnectedDevicesReader()
+        self.sleepForensicsReader = SleepForensicsReader()
+        self.chargerStore = ChargerFingerprintStore()
     }
 
     public func readSnapshot() -> BatteryTelemetrySnapshot {
@@ -136,5 +145,39 @@ public final class HardwareTelemetryProvider: @unchecked Sendable {
     /// Direct read-only access to the raw AppleSMC sensor snapshot.
     public func readSMCSensors() -> SMCSensorSnapshot {
         smcReader.readAllSensors()
+    }
+
+    // MARK: - v2.0 Hardware Telemetry APIs
+
+    public func readPowerRails() -> PowerRailBreakdown {
+        let sysWatts = iokitReader.readBattery()?.telemetrySystemLoadWatts
+        return powerRailReader.readPowerRails(systemTotalWatts: sysWatts)
+    }
+
+    public func readConnectedDevices() -> [ConnectedDeviceBattery] {
+        connectedDevicesReader.readConnectedDevices()
+    }
+
+    public func readSleepForensics() -> SleepForensicsReport {
+        sleepForensicsReader.readSleepForensics()
+    }
+
+    public func currentChargerFingerprint(snapshot: BatteryTelemetrySnapshot? = nil) -> ChargerFingerprint? {
+        let snap = snapshot ?? readSnapshot()
+        return chargerStore.observe(snapshot: snap)
+    }
+
+    public func allSavedChargers() -> [ChargerFingerprint] {
+        chargerStore.allChargers()
+    }
+
+    @discardableResult
+    public func renameCharger(signature: String, name: String) -> ChargerFingerprint? {
+        chargerStore.rename(signature: signature, name: name)
+    }
+
+    @discardableResult
+    public func bindCharger(signature: String, profileID: UUID?) -> ChargerFingerprint? {
+        chargerStore.bindProfile(signature: signature, profileID: profileID)
     }
 }

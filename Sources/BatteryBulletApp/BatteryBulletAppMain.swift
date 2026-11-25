@@ -66,7 +66,7 @@ enum BatteryBulletEntry {
     }
 }
 
-// MARK: - AppKit Delegate (Activation Policy + URL Scheme + Window Lifecycle)
+// MARK: - AppKit Delegate (Activation Policy + URL Scheme + Global HUD Hotkey + Window Lifecycle)
 
 @MainActor
 final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -85,12 +85,33 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             NSApp.setActivationPolicy(.accessory)
         }
 
+        // Register global Floating Telemetry HUD hotkey (⌘⇧B) & Smart Notification authorization
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, let vm = self.viewModel else { return }
+            vm.onOpenDashboardRequested = { [weak self] in
+                self?.openDashboardAction?()
+                self?.bringDashboardToFront()
+            }
+            if vm.hudHotkeyEnabled {
+                FloatingHUDController.shared.registerGlobalHotkey { [weak vm] in
+                    vm?.toggleFloatingHUD()
+                }
+            }
+            if vm.notificationPrefs.enabled {
+                SmartNotificationManager.shared.requestAuthorizationIfNeeded()
+            }
+        }
+
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleWindowWillClose(_:)),
             name: NSWindow.willCloseNotification,
             object: nil
         )
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        FloatingHUDController.shared.unregisterGlobalHotkey()
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -112,7 +133,6 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     @objc private func handleWindowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow else { return }
         if closing.title == "BatteryBullet" || closing.identifier?.rawValue == "dashboard" {
-            // Return cleanly to Menu Bar accessory mode when Dashboard window closes
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                 let hasVisibleMainWindow = NSApp.windows.contains {
                     $0 != closing && $0.isVisible && ($0.title == "BatteryBullet" || $0.identifier?.rawValue == "dashboard")
@@ -165,7 +185,7 @@ struct BatteryBulletSwiftUIApp: App {
                     appDelegate.bringDashboardToFront()
                 }
         }
-        .defaultSize(width: 1080, height: 740)
+        .defaultSize(width: 1120, height: 780)
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
     }
@@ -182,6 +202,7 @@ private struct MenuBarPopoverContainer: View {
             .onAppear {
                 appDelegate.viewModel = vm
                 appDelegate.openDashboardAction = openDashboard
+                vm.onOpenDashboardRequested = openDashboard
             }
             .onOpenURL { url in
                 vm.handleIncomingURL(url)

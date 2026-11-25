@@ -298,6 +298,24 @@ public struct DashboardWindowView: View {
                     ))
 
                     Button {
+                        vm.toggleFloatingHUD()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: vm.isHUDVisible ? "pip.fill" : "pip")
+                                .font(.system(size: 10.5))
+                            Text("HUD")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        }
+                        .foregroundStyle(vm.isHUDVisible ? BBColors.signalOrange : BBColors.textSecondary)
+                    }
+                    .buttonStyle(TactileInstrumentButtonStyle(
+                        isActive: vm.isHUDVisible,
+                        accent: BBColors.signalOrange,
+                        compact: true
+                    ))
+                    .help("Toggle Floating Telemetry HUD (⌘⇧B)")
+
+                    Button {
                         vm.refreshNow(forceDeep: true)
                     } label: {
                         Image(systemName: "arrow.clockwise")

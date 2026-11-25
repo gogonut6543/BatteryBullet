@@ -573,3 +573,399 @@ public struct ControlEngine: Sendable, Equatable {
         }
     }
 }
+
+// MARK: - Cool-Charge Acoustic Fan State Machine
+
+/// Persistent hysteresis memory for the deterministic Cool-Charge fan controller.
+public struct CoolChargeFanMemory: Codable, Sendable, Equatable {
+    /// True while manual Cool-Charge RPM override is latched ON until battery cools to `releaseTempC`.
+    public var isOverrideLatched: Bool
+
+    public init(isOverrideLatched: Bool = false) {
+        self.isOverrideLatched = isOverrideLatched
+    }
+}
+
+/// Output fan directive produced by a single `CoolChargeFanEngine` evaluation.
+public struct CoolChargeFanDecision: Equatable, Sendable {
+    public var overrideActive: Bool
+    /// Clamped target RPM when `overrideActive == true`, or `nil` to restore automatic macOS fan control.
+    public var targetRPM: Int?
+    public var reason: String
+    public var updatedMemory: CoolChargeFanMemory
+
+    public init(
+        overrideActive: Bool,
+        targetRPM: Int?,
+        reason: String,
+        updatedMemory: CoolChargeFanMemory
+    ) {
+        self.overrideActive = overrideActive
+        self.targetRPM = targetRPM
+        self.reason = reason
+        self.updatedMemory = updatedMemory
+    }
+}
+
+/// Pure, deterministic Cool-Charge acoustic fan curve state machine with thermal hysteresis
+/// and fast-charge trigger support.
+public struct CoolChargeFanEngine: Sendable, Equatable {
+    public static let defaultMinRPM: Int = 1200
+    public static let defaultMaxRPM: Int = 6500
+
+    public var memory: CoolChargeFanMemory
+
+    public init(memory: CoolChargeFanMemory = .init()) {
+        self.memory = memory
+    }
+
+    /// Resets any latched override (used on sleep, shutdown, and restoreDefaults).
+    public mutating func resetOverride() {
+        memory.isOverrideLatched = false
+    }
+
+    public mutating func evaluate(
+        config: CoolChargeFanConfig,
+        telemetry: BatteryTelemetrySnapshot,
+        isSystemSleeping: Bool = false
+    ) -> CoolChargeFanDecision {
+        let decision = Self.evaluate(
+            config: config,
+            telemetry: telemetry,
+            isSystemSleeping: isSystemSleeping,
+            memory: memory
+        )
+        memory = decision.updatedMemory
+        return decision
+    }
+
+    public static func sanitize(_ config: CoolChargeFanConfig) -> CoolChargeFanConfig {
+        var out = config
+        out.targetRPM = min(7500, max(1000, out.targetRPM))
+        out.triggerTempC = min(55.0, max(25.0, out.triggerTempC))
+        out.releaseTempC = min(out.triggerTempC - 0.5, max(18.0, out.releaseTempC))
+        out.fastChargeThresholdWatts = min(150.0, max(5.0, out.fastChargeThresholdWatts))
+        return out
+    }
+
+    public static func clampRPM(_ requestedRPM: Int, fan: FanMetrics) -> Int {
+        let minRPM = fan.rpmMin > 0 ? Int(fan.rpmMin.rounded(.up)) : defaultMinRPM
+        let maxRPM = fan.rpmMax > Double(minRPM) ? Int(fan.rpmMax.rounded(.down)) : defaultMaxRPM
+        return min(maxRPM, max(minRPM, requestedRPM))
+    }
+
+    public static func evaluate(
+        config: CoolChargeFanConfig,
+        telemetry: BatteryTelemetrySnapshot,
+        isSystemSleeping: Bool = false,
+        memory: CoolChargeFanMemory = .init()
+    ) -> CoolChargeFanDecision {
+        var nextMem = memory
+
+        // Safety first: never hold manual fan speed while sleeping.
+        if isSystemSleeping {
+            nextMem.isOverrideLatched = false
+            return CoolChargeFanDecision(
+                overrideActive: false,
+                targetRPM: nil,
+                reason: "System sleeping: automatic macOS fan control restored",
+                updatedMemory: nextMem
+            )
+        }
+
+        guard config.enabled else {
+            nextMem.isOverrideLatched = false
+            return CoolChargeFanDecision(
+                overrideActive: false,
+                targetRPM: nil,
+                reason: "Cool-Charge fan control disabled (automatic macOS fan)",
+                updatedMemory: nextMem
+            )
+        }
+
+        guard telemetry.fan.fanCount > 0 else {
+            nextMem.isOverrideLatched = false
+            return CoolChargeFanDecision(
+                overrideActive: false,
+                targetRPM: nil,
+                reason: "No controllable fan detected on this Mac",
+                updatedMemory: nextMem
+            )
+        }
+
+        let safe = sanitize(config)
+        let targetRPM = clampRPM(safe.targetRPM, fan: telemetry.fan)
+        let tempC = telemetry.thermals.batteryTempC
+        let chargeWatts = telemetry.powerFlow.batteryPowerWatts
+
+        let tempTriggered = tempC >= safe.triggerTempC
+        let fastChargeTriggered = safe.coolWhileFastCharging && chargeWatts >= safe.fastChargeThresholdWatts
+
+        if tempTriggered || fastChargeTriggered {
+            nextMem.isOverrideLatched = true
+            let reason: String
+            if tempTriggered && fastChargeTriggered {
+                reason = String(
+                    format: "Cool-Charge active (%d RPM): battery %.1f°C ≥ %.1f°C & fast charging %.1fW",
+                    targetRPM, tempC, safe.triggerTempC, chargeWatts
+                )
+            } else if tempTriggered {
+                reason = String(
+                    format: "Cool-Charge active (%d RPM): battery %.1f°C ≥ %.1f°C",
+                    targetRPM, tempC, safe.triggerTempC
+                )
+            } else {
+                reason = String(
+                    format: "Cool-Charge active (%d RPM): fast charging %.1fW ≥ %.1fW",
+                    targetRPM, chargeWatts, safe.fastChargeThresholdWatts
+                )
+            }
+            return CoolChargeFanDecision(
+                overrideActive: true,
+                targetRPM: targetRPM,
+                reason: reason,
+                updatedMemory: nextMem
+            )
+        }
+
+        if nextMem.isOverrideLatched {
+            if tempC <= safe.releaseTempC {
+                nextMem.isOverrideLatched = false
+                return CoolChargeFanDecision(
+                    overrideActive: false,
+                    targetRPM: nil,
+                    reason: String(
+                        format: "Battery cooled to %.1f°C (≤ %.1f°C): automatic macOS fan restored",
+                        tempC, safe.releaseTempC
+                    ),
+                    updatedMemory: nextMem
+                )
+            } else {
+                return CoolChargeFanDecision(
+                    overrideActive: true,
+                    targetRPM: targetRPM,
+                    reason: String(
+                        format: "Cool-Charge cooling (%d RPM): %.1f°C → %.1f°C release",
+                        targetRPM, tempC, safe.releaseTempC
+                    ),
+                    updatedMemory: nextMem
+                )
+            }
+        }
+
+        return CoolChargeFanDecision(
+            overrideActive: false,
+            targetRPM: nil,
+            reason: "Cool-Charge standby (automatic macOS fan)",
+            updatedMemory: nextMem
+        )
+    }
+}
+
+// MARK: - Automatic macOS Low Power Mode State Machine
+
+/// Persistent session memory for `LowPowerModeEngine`.
+public struct LowPowerModeMemory: Codable, Sendable, Equatable {
+    /// True ONLY when BatteryBullet itself enabled Low Power Mode, so AC restore never fights manual user settings.
+    public var enabledByBatteryBullet: Bool
+    /// Prevents repeatedly re-enabling Low Power Mode during the same battery session if the user manually turns it off.
+    public var triggeredThisBatterySession: Bool
+
+    public init(
+        enabledByBatteryBullet: Bool = false,
+        triggeredThisBatterySession: Bool = false
+    ) {
+        self.enabledByBatteryBullet = enabledByBatteryBullet
+        self.triggeredThisBatterySession = triggeredThisBatterySession
+    }
+}
+
+public enum LowPowerModeAction: String, Codable, Sendable, Equatable {
+    case noChange
+    case enable
+    case disable
+}
+
+public struct LowPowerModeDecision: Equatable, Sendable {
+    public var action: LowPowerModeAction
+    public var expectedActive: Bool
+    public var reason: String
+    public var updatedMemory: LowPowerModeMemory
+
+    public init(
+        action: LowPowerModeAction,
+        expectedActive: Bool,
+        reason: String,
+        updatedMemory: LowPowerModeMemory
+    ) {
+        self.action = action
+        self.expectedActive = expectedActive
+        self.reason = reason
+        self.updatedMemory = updatedMemory
+    }
+}
+
+/// Pure, deterministic state machine deciding when to toggle macOS Low Power Mode.
+public struct LowPowerModeEngine: Sendable, Equatable {
+    public var memory: LowPowerModeMemory
+
+    public init(memory: LowPowerModeMemory = .init()) {
+        self.memory = memory
+    }
+
+    /// Resets per-session trigger suppression (e.g., when user updates `LowPowerModePolicy`).
+    public mutating func resetSessionTrigger() {
+        memory.triggeredThisBatterySession = false
+    }
+
+    public mutating func commit(_ updatedMemory: LowPowerModeMemory) {
+        memory = updatedMemory
+    }
+
+    public static func sanitize(_ policy: LowPowerModePolicy) -> LowPowerModePolicy {
+        LowPowerModePolicy(
+            autoEnableOnBattery: policy.autoEnableOnBattery,
+            batteryThresholdPercent: min(100, max(5, policy.batteryThresholdPercent)),
+            autoRestoreOnAC: policy.autoRestoreOnAC
+        )
+    }
+
+    /// Parses `pmset -g` stdout for `lowpowermode 0|1`.
+    public static func parsePmsetLowPowerMode(output: String) -> Bool? {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("lowpowermode") {
+                let parts = trimmed.split(whereSeparator: \.isWhitespace)
+                if parts.count >= 2, let val = Int(parts[1]) {
+                    return val != 0
+                }
+            }
+        }
+        return nil
+    }
+
+    public func evaluate(
+        policy: LowPowerModePolicy,
+        telemetry: BatteryTelemetrySnapshot,
+        systemLowPowerModeActive: Bool,
+        adapterActivelyIsolated: Bool = false
+    ) -> LowPowerModeDecision {
+        Self.evaluate(
+            policy: policy,
+            telemetry: telemetry,
+            systemLowPowerModeActive: systemLowPowerModeActive,
+            adapterActivelyIsolated: adapterActivelyIsolated,
+            memory: memory
+        )
+    }
+
+    public static func evaluate(
+        policy: LowPowerModePolicy,
+        telemetry: BatteryTelemetrySnapshot,
+        systemLowPowerModeActive: Bool,
+        adapterActivelyIsolated: Bool = false,
+        memory: LowPowerModeMemory = .init()
+    ) -> LowPowerModeDecision {
+        let safe = sanitize(policy)
+        var nextMem = memory
+
+        // Treat SMC-isolated Active Discharge on a desk charger as still attached to AC.
+        let isOnBattery = !telemetry.isExternalConnected
+            && !telemetry.charger.isAdapterDisabled
+            && !adapterActivelyIsolated
+
+        if isOnBattery {
+            guard safe.autoEnableOnBattery else {
+                if !systemLowPowerModeActive {
+                    nextMem.enabledByBatteryBullet = false
+                }
+                return LowPowerModeDecision(
+                    action: .noChange,
+                    expectedActive: systemLowPowerModeActive,
+                    reason: "Auto Low Power Mode disabled",
+                    updatedMemory: nextMem
+                )
+            }
+
+            let threshold = safe.batteryThresholdPercent
+            let meetsThreshold = (threshold >= 100) || (telemetry.stateOfCharge <= threshold)
+
+            if meetsThreshold {
+                if systemLowPowerModeActive {
+                    nextMem.triggeredThisBatterySession = true
+                    return LowPowerModeDecision(
+                        action: .noChange,
+                        expectedActive: true,
+                        reason: "Low Power Mode active on battery (\(telemetry.stateOfCharge)%)",
+                        updatedMemory: nextMem
+                    )
+                }
+
+                if nextMem.triggeredThisBatterySession {
+                    // User manually turned Low Power Mode off during this battery session — respect it.
+                    nextMem.enabledByBatteryBullet = false
+                    return LowPowerModeDecision(
+                        action: .noChange,
+                        expectedActive: false,
+                        reason: "Respecting manual Low Power Mode off during current battery session",
+                        updatedMemory: nextMem
+                    )
+                }
+
+                nextMem.enabledByBatteryBullet = true
+                nextMem.triggeredThisBatterySession = true
+                return LowPowerModeDecision(
+                    action: .enable,
+                    expectedActive: true,
+                    reason: "Unplugged at \(telemetry.stateOfCharge)% (≤ \(threshold)%): enabling Low Power Mode",
+                    updatedMemory: nextMem
+                )
+            } else {
+                if !systemLowPowerModeActive {
+                    nextMem.enabledByBatteryBullet = false
+                }
+                return LowPowerModeDecision(
+                    action: .noChange,
+                    expectedActive: systemLowPowerModeActive,
+                    reason: "On battery at \(telemetry.stateOfCharge)% (waiting for ≤ \(threshold)%)",
+                    updatedMemory: nextMem
+                )
+            }
+        } else {
+            // Plugged into AC power.
+            nextMem.triggeredThisBatterySession = false
+
+            if safe.autoRestoreOnAC && nextMem.enabledByBatteryBullet {
+                nextMem.enabledByBatteryBullet = false
+                if systemLowPowerModeActive {
+                    return LowPowerModeDecision(
+                        action: .disable,
+                        expectedActive: false,
+                        reason: "AC power connected: restoring Low Power Mode off",
+                        updatedMemory: nextMem
+                    )
+                }
+                return LowPowerModeDecision(
+                    action: .noChange,
+                    expectedActive: false,
+                    reason: "AC power connected: Low Power Mode already off",
+                    updatedMemory: nextMem
+                )
+            }
+
+            if !systemLowPowerModeActive {
+                nextMem.enabledByBatteryBullet = false
+            }
+
+            let reason = systemLowPowerModeActive
+                ? "Preserving user-enabled Low Power Mode on AC power"
+                : "AC power connected: Low Power Mode off"
+            return LowPowerModeDecision(
+                action: .noChange,
+                expectedActive: systemLowPowerModeActive,
+                reason: reason,
+                updatedMemory: nextMem
+            )
+        }
+    }
+}

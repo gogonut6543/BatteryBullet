@@ -2,7 +2,8 @@ import SwiftUI
 import Charts
 import BatteryBulletCore
 
-/// Dashboard Tab 1: Live Power Flow Schematic, Oscilloscope Charts, Energy Hogs & Thermal/Fan Rack
+/// Dashboard Tab 1: Live Power Flow Schematic, Apple Silicon Power Rail Breakdown,
+/// Oscilloscope Charts, Energy Hogs, Thermal/Fan Rack & Sleep Forensics Detective
 public struct PowerFlowTabView: View {
     @ObservedObject public var vm: BatteryBulletViewModel
     public var staticPhase: Double?
@@ -22,9 +23,9 @@ public struct PowerFlowTabView: View {
     public var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                // Hero Live Power Flow Schematic
-                InstrumentCard(padding: 16, showDotGrid: true) {
-                    VStack(spacing: 14) {
+                // 1. Hero Live Power Flow Schematic
+                InstrumentCard(padding: 15, showDotGrid: true) {
+                    VStack(spacing: 13) {
                         PowerFlowDiagramView(
                             snapshot: vm.snapshot,
                             policy: vm.policy,
@@ -41,7 +42,7 @@ public struct PowerFlowTabView: View {
                                 value: String(format: "%.1f", vm.snapshot.powerFlow.wallInputWatts),
                                 unit: "W",
                                 accent: BBColors.bypassEmerald,
-                                valueSize: 18
+                                valueSize: 17
                             )
                             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -50,7 +51,7 @@ public struct PowerFlowTabView: View {
                                 value: String(format: "%.1f", vm.snapshot.powerFlow.systemLoadWatts),
                                 unit: "W",
                                 accent: BBColors.voltageCyan,
-                                valueSize: 18
+                                valueSize: 17
                             )
                             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -61,7 +62,7 @@ public struct PowerFlowTabView: View {
                                 accent: abs(vm.snapshot.powerFlow.batteryPowerWatts) < 0.3
                                     ? BBColors.bypassEmerald
                                     : (vm.snapshot.powerFlow.batteryPowerWatts > 0 ? BBColors.signalOrange : BBColors.thermalAmber),
-                                valueSize: 18
+                                valueSize: 17
                             )
                             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -70,7 +71,7 @@ public struct PowerFlowTabView: View {
                                 value: String(format: "%.1f", max(vm.snapshot.powerFlow.inputVoltageVolts, vm.snapshot.adapter.negotiatedVoltageVolts)),
                                 unit: "V",
                                 accent: BBColors.textPrimary,
-                                valueSize: 18
+                                valueSize: 17
                             )
                             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -79,17 +80,20 @@ public struct PowerFlowTabView: View {
                                 value: String(format: "%.1f", vm.snapshot.thermals.batteryTempC),
                                 unit: "°C",
                                 accent: BBColors.color(for: vm.snapshot.thermals.thermalState),
-                                valueSize: 18
+                                valueSize: 17
                             )
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
 
-                // Multi-Series Live Oscilloscope (Swift Charts)
+                // 2. Apple Silicon Power Rail Breakdown (CPU / GPU / ANE / DRAM / Other)
+                powerRailBreakdownCard
+
+                // 3. Multi-Series Live Oscilloscope (Swift Charts)
                 oscilloscopeCard
 
-                // Bottom Two-Column Telemetry Rack: Energy Hogs + Thermal/Fan Sensors
+                // 4. Two-Column Telemetry Rack: Energy Hogs + Thermal/Fan Sensors
                 HStack(alignment: .top, spacing: 14) {
                     energyHogsCard
                         .frame(maxWidth: .infinity)
@@ -97,8 +101,82 @@ public struct PowerFlowTabView: View {
                     thermalAndFanCard
                         .frame(width: 298)
                 }
+
+                // 5. Overnight Vampire-Drain Detective (Sleep Forensics)
+                sleepForensicsCard
             }
             .padding(16)
+        }
+    }
+
+    // MARK: - Apple Silicon Power Rail Breakdown
+
+    private var powerRailBreakdownCard: some View {
+        let r = vm.powerRails
+        let total = max(0.1, r.totalWatts > 0.05 ? r.totalWatts : (r.cpuWatts + r.gpuWatts + r.aneWatts + r.dramWatts + r.otherWatts))
+        let segments: [(String, Double, Color)] = [
+            ("CPU", max(0, r.cpuWatts), BBColors.signalOrange),
+            ("GPU", max(0, r.gpuWatts), BBColors.voltageCyan),
+            ("ANE", max(0, r.aneWatts), BBColors.bypassEmerald),
+            ("DRAM", max(0, r.dramWatts), BBColors.thermalAmber),
+            ("OTHER", max(0, r.otherWatts), BBColors.textTertiary)
+        ]
+
+        return InstrumentCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 11) {
+                CardHeaderRow(
+                    title: "APPLE SILICON POWER RAIL BREAKDOWN",
+                    subtitle: "Live silicon energy domains via \(r.source)",
+                    icon: "cpu.fill",
+                    iconColor: BBColors.signalOrange
+                ) {
+                    InstrumentPill(String(format: "%.1fW TOTAL", total), color: BBColors.voltageCyan, showDot: false)
+                }
+
+                // Precision Horizontal Segmented Distribution Bar
+                GeometryReader { geo in
+                    let usableW = max(1, geo.size.width - CGFloat(segments.count - 1) * 3)
+                    HStack(spacing: 3) {
+                        ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
+                            let frac = max(0.025, seg.1 / total)
+                            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                                .fill(seg.2)
+                                .frame(width: max(6, usableW * frac))
+                        }
+                    }
+                }
+                .frame(height: 10)
+                .padding(3)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(BBColors.recessedWell))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(BBColors.hairline, lineWidth: 0.7))
+
+                // 5 Monospaced Rail Readouts
+                HStack(spacing: 8) {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
+                        let pct = Int(round((seg.1 / total) * 100))
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 4) {
+                                Circle().fill(seg.2).frame(width: 6, height: 6)
+                                Text(seg.0)
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(BBColors.textSecondary)
+                                Spacer(minLength: 0)
+                                Text("\(pct)%")
+                                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(BBColors.textTertiary)
+                            }
+                            Text(String(format: "%.1fW", seg.1))
+                                .font(.system(size: 13.5, weight: .bold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(BBColors.textPrimary)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 7.5, style: .continuous).fill(BBColors.recessedWell))
+                    }
+                }
+            }
         }
     }
 
@@ -139,10 +217,10 @@ public struct PowerFlowTabView: View {
 
                 if chartMode == .watts {
                     wattsChart
-                        .frame(height: 146)
+                        .frame(height: 138)
                 } else {
                     thermalChart
-                        .frame(height: 146)
+                        .frame(height: 138)
                 }
             }
         }
@@ -281,8 +359,8 @@ public struct PowerFlowTabView: View {
     private var energyHogsCard: some View {
         let maxW = max(1.0, vm.topEnergyApps.map(\.estimatedWatts).max() ?? 6.0)
 
-        return InstrumentCard(padding: 15) {
-            VStack(alignment: .leading, spacing: 11) {
+        return InstrumentCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
                 CardHeaderRow(
                     title: "PER-APP ENERGY CONSUMERS",
                     subtitle: "Estimated live wattage share & battery runtime saved if quit",
@@ -300,9 +378,9 @@ public struct PowerFlowTabView: View {
                         .foregroundStyle(BBColors.textSecondary)
                         .padding(.vertical, 20)
                 } else {
-                    VStack(spacing: 8) {
-                        ForEach(vm.topEnergyApps.prefix(6)) { app in
-                            VStack(spacing: 4) {
+                    VStack(spacing: 7.5) {
+                        ForEach(vm.topEnergyApps.prefix(5)) { app in
+                            VStack(spacing: 3.5) {
                                 HStack(spacing: 8) {
                                     Text(app.name)
                                         .font(.system(size: 12, weight: .semibold))
@@ -457,5 +535,121 @@ public struct PowerFlowTabView: View {
                 .foregroundStyle(BBColors.textPrimary)
                 .frame(width: 48, alignment: .trailing)
         }
+    }
+
+    // MARK: - Overnight Vampire-Drain Detective (Sleep Forensics)
+
+    private var sleepForensicsCard: some View {
+        let report = vm.sleepForensics
+        let drainAccent: Color = report.totalPercentLostAsleep24h >= 10
+            ? BBColors.alertCrimson
+            : (report.totalPercentLostAsleep24h >= 4 ? BBColors.thermalAmber : BBColors.bypassEmerald)
+
+        return InstrumentCard(padding: 15) {
+            VStack(alignment: .leading, spacing: 12) {
+                CardHeaderRow(
+                    title: "OVERNIGHT VAMPIRE-DRAIN DETECTIVE · SLEEP FORENSICS",
+                    subtitle: "24h pmset sleep drain, DarkWake wake culprits & active sleep-blocking assertions",
+                    icon: "moon.zzz.fill",
+                    iconColor: BBColors.voltageCyan
+                ) {
+                    HStack(spacing: 6) {
+                        InstrumentPill("-\(report.totalPercentLostAsleep24h)% ASLEEP", color: drainAccent, showDot: false)
+                        InstrumentPill("\(report.totalDarkWakes24h) DARKWAKES", color: BBColors.thermalAmber, showDot: false)
+                        if let culprit = report.topWakeReason, !culprit.isEmpty {
+                            InstrumentPill(shortWakeLabel(culprit), color: BBColors.voltageCyan, showDot: false)
+                        }
+                    }
+                }
+
+                HStack(alignment: .top, spacing: 14) {
+                    // Left: Recent Sleep Sessions
+                    VStack(alignment: .leading, spacing: 7) {
+                        MicroLabel("RECENT SLEEP SESSIONS (24H)")
+                        if report.sessions.isEmpty {
+                            Text("No battery sleep sessions recorded in the last 24 hours.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(BBColors.textSecondary)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(BBColors.recessedWell))
+                        } else {
+                            ForEach(report.sessions.prefix(3)) { session in
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(session.startDate, format: .dateTime.hour().minute()) – \(session.endDate, format: .dateTime.hour().minute())")
+                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(BBColors.textPrimary)
+                                        Text("\(BBFormat.duration(minutes: session.durationMinutes)) · \(session.darkWakeCount) DarkWakes · \(session.wakeReasons.first ?? "Scheduled")")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundStyle(BBColors.textSecondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Text("\(session.startPercent)% → \(session.endPercent)%")
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(BBColors.textSecondary)
+                                    Text("-\(session.percentLost)%")
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(session.percentLost >= 5 ? BBColors.alertCrimson : (session.percentLost > 0 ? BBColors.thermalAmber : BBColors.bypassEmerald))
+                                        .frame(width: 34, alignment: .trailing)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(BBColors.recessedWell))
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+
+                    // Right: Active Sleep-Blocking Power Assertions
+                    VStack(alignment: .leading, spacing: 7) {
+                        MicroLabel("SLEEP-BLOCKING ASSERTIONS (\(report.activeAssertions.count))")
+                        if report.activeAssertions.isEmpty {
+                            HStack(spacing: 7) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(BBColors.bypassEmerald)
+                                Text("No processes currently preventing idle sleep.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(BBColors.textSecondary)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(BBColors.bypassEmerald.opacity(0.08)))
+                        } else {
+                            ForEach(report.activeAssertions.prefix(3)) { item in
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 1.5) {
+                                        Text(item.processName)
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(BBColors.textPrimary)
+                                            .lineLimit(1)
+                                        Text(item.assertionType)
+                                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(BBColors.thermalAmber)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if !item.durationText.isEmpty {
+                                        Text(item.durationText)
+                                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(BBColors.textSecondary)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(BBColors.recessedWell))
+                            }
+                        }
+                    }
+                    .frame(width: 298)
+                }
+            }
+        }
+    }
+
+    private func shortWakeLabel(_ raw: String) -> String {
+        if raw.count <= 20 { return raw }
+        return String(raw.prefix(19)) + "…"
     }
 }

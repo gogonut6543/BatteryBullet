@@ -181,6 +181,28 @@ public final class AutomationEngine: @unchecked Sendable {
         snapshot: BatteryTelemetrySnapshot,
         now: Date = Date()
     ) -> AutomationMatch? {
+        evaluate(profiles: profiles, snapshot: snapshot, charger: nil, now: now)
+    }
+
+    /// Priority-ordered evaluation supporting named USB-C charger fingerprint binding (`boundProfileID`),
+    /// which takes top priority whenever that specific charger is physically connected.
+    public func evaluate(
+        profiles: [AutomationProfile],
+        snapshot: BatteryTelemetrySnapshot,
+        charger: ChargerFingerprint?,
+        now: Date = Date()
+    ) -> AutomationMatch? {
+        if snapshot.isExternalConnected,
+           let charger,
+           let boundID = charger.boundProfileID,
+           let boundProfile = profiles.first(where: { $0.id == boundID && $0.isEnabled }) {
+            let label = charger.customName.isEmpty ? "\(charger.ratedWatts)W USB-C" : charger.customName
+            return AutomationMatch(
+                profile: boundProfile,
+                reason: "Bound to charger \"\(label)\" (\(charger.ratedWatts)W)"
+            )
+        }
+
         let enabled = profiles
             .filter(\.isEnabled)
             .sorted { lhs, rhs in
@@ -363,5 +385,198 @@ public final class AutomationEngine: @unchecked Sendable {
                     startDate: $0.startDate
                 )
             }
+    }
+}
+
+/// Decision emitted by `AutoSwitchCoordinator` on each evaluation tick.
+public struct AutoSwitchDecision: Sendable, Equatable {
+    public var shouldApply: Bool
+    public var match: AutomationMatch?
+    public var appliedPolicy: ChargePolicy?
+    public var isManualOverridePinned: Bool
+    public var cooldownRemainingSeconds: TimeInterval
+    public var statusReason: String
+
+    public init(
+        shouldApply: Bool,
+        match: AutomationMatch? = nil,
+        appliedPolicy: ChargePolicy? = nil,
+        isManualOverridePinned: Bool = false,
+        cooldownRemainingSeconds: TimeInterval = 0,
+        statusReason: String = ""
+    ) {
+        self.shouldApply = shouldApply
+        self.match = match
+        self.appliedPolicy = appliedPolicy
+        self.isManualOverridePinned = isManualOverridePinned
+        self.cooldownRemainingSeconds = cooldownRemainingSeconds
+        self.statusReason = statusReason
+    }
+}
+
+/// Coordinates true automatic Smart Profile switching with a 60-second anti-flap cooldown
+/// and a `manualOverridePinned` latch that pauses auto-switching when the user manually
+/// adjusts the charge slider until unpinned or the charger unplugs/replugs.
+public final class AutoSwitchCoordinator: @unchecked Sendable {
+    public let cooldownSeconds: TimeInterval
+    private let lock = NSLock()
+
+    private var _isEnabled: Bool
+    private var _manualOverridePinned: Bool = false
+    private var _lastAppliedProfileID: UUID? = nil
+    private var _lastSwitchAt: Date? = nil
+    private var lastExternalConnected: Bool? = nil
+    private var lastChargerSignature: String? = nil
+
+    public var isEnabled: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _isEnabled }
+        set { lock.lock(); defer { lock.unlock() }; _isEnabled = newValue }
+    }
+
+    public var manualOverridePinned: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _manualOverridePinned
+    }
+
+    public var lastAppliedProfileID: UUID? {
+        lock.lock(); defer { lock.unlock() }
+        return _lastAppliedProfileID
+    }
+
+    public var lastSwitchAt: Date? {
+        lock.lock(); defer { lock.unlock() }
+        return _lastSwitchAt
+    }
+
+    public init(cooldownSeconds: TimeInterval = 60.0, isEnabled: Bool = true) {
+        self.cooldownSeconds = max(0.0, cooldownSeconds)
+        self._isEnabled = isEnabled
+    }
+
+    /// Pins manual control (call when user drags the limit slider or manually edits policy).
+    public func pinManualOverride() {
+        lock.lock()
+        defer { lock.unlock() }
+        _manualOverridePinned = true
+    }
+
+    /// Resumes automatic profile switching immediately.
+    public func unpinManualOverride() {
+        lock.lock()
+        defer { lock.unlock() }
+        _manualOverridePinned = false
+    }
+
+    /// Evaluates whether a profile transition should apply a new `ChargePolicy` right now.
+    public func evaluateSwitch(
+        engine: AutomationEngine,
+        profiles: [AutomationProfile],
+        snapshot: BatteryTelemetrySnapshot,
+        currentPolicy: ChargePolicy,
+        charger: ChargerFingerprint? = nil,
+        now: Date = Date()
+    ) -> AutoSwitchDecision {
+        lock.lock()
+        defer { lock.unlock() }
+
+        // Detect physical charger unplug/replug or brick swap -> auto-release manual pin
+        let powerStateChanged = (lastExternalConnected != nil && lastExternalConnected != snapshot.isExternalConnected)
+        let currentSig = snapshot.isExternalConnected ? charger?.signature : nil
+        let chargerSwapped = (lastChargerSignature != nil && currentSig != nil && lastChargerSignature != currentSig)
+        if _manualOverridePinned && (powerStateChanged || chargerSwapped) {
+            _manualOverridePinned = false
+        }
+        lastExternalConnected = snapshot.isExternalConnected
+        lastChargerSignature = currentSig
+
+        let match = engine.evaluate(profiles: profiles, snapshot: snapshot, charger: charger, now: now)
+
+        guard _isEnabled else {
+            return AutoSwitchDecision(
+                shouldApply: false,
+                match: match,
+                isManualOverridePinned: _manualOverridePinned,
+                statusReason: "Auto-switching disabled"
+            )
+        }
+
+        if _manualOverridePinned {
+            return AutoSwitchDecision(
+                shouldApply: false,
+                match: match,
+                isManualOverridePinned: true,
+                statusReason: "Manual override pinned — unplug/replug or tap Resume Auto"
+            )
+        }
+
+        guard let match else {
+            return AutoSwitchDecision(
+                shouldApply: false,
+                match: nil,
+                isManualOverridePinned: false,
+                statusReason: "No automation profile matched"
+            )
+        }
+
+        let target = match.profile
+        let alreadyMatchesPolicy =
+            _lastAppliedProfileID == target.id &&
+            currentPolicy.chargeLimit == target.chargeLimit &&
+            currentPolicy.sailing.enabled == target.sailingEnabled &&
+            currentPolicy.sailing.dropPercent == target.sailingDrop &&
+            currentPolicy.topUpActive == target.topUpOnMatch &&
+            abs(currentPolicy.heatProtection.maxTempC - target.heatProtectionMaxC) < 0.1
+
+        if alreadyMatchesPolicy {
+            return AutoSwitchDecision(
+                shouldApply: false,
+                match: match,
+                isManualOverridePinned: false,
+                statusReason: "Active profile \(target.name) already enforced"
+            )
+        }
+
+        // Enforce 60s anti-flap cooldown between distinct profile switches
+        if let prevID = _lastAppliedProfileID,
+           prevID != target.id,
+           let lastAt = _lastSwitchAt {
+            let elapsed = now.timeIntervalSince(lastAt)
+            if elapsed < cooldownSeconds {
+                let remaining = max(0.0, cooldownSeconds - elapsed)
+                return AutoSwitchDecision(
+                    shouldApply: false,
+                    match: match,
+                    isManualOverridePinned: false,
+                    cooldownRemainingSeconds: remaining,
+                    statusReason: String(format: "Anti-flap cooldown (%.0fs remaining before switching to %@)", remaining, target.name)
+                )
+            }
+        }
+
+        var nextPolicy = currentPolicy
+        nextPolicy.chargeLimit = min(100, max(20, target.chargeLimit))
+        nextPolicy.sailing = SailingConfig(
+            enabled: target.sailingEnabled,
+            dropPercent: min(30, max(1, target.sailingDrop))
+        )
+        nextPolicy.heatProtection.maxTempC = target.heatProtectionMaxC
+        nextPolicy.heatProtection.resumeTempC = min(
+            nextPolicy.heatProtection.resumeTempC,
+            max(20.0, target.heatProtectionMaxC - 4.0)
+        )
+        nextPolicy.topUpActive = target.topUpOnMatch
+        nextPolicy.activeProfileName = target.name
+
+        _lastAppliedProfileID = target.id
+        _lastSwitchAt = now
+
+        return AutoSwitchDecision(
+            shouldApply: true,
+            match: match,
+            appliedPolicy: nextPolicy,
+            isManualOverridePinned: false,
+            cooldownRemainingSeconds: 0,
+            statusReason: "Switched to \(target.name) (\(match.reason))"
+        )
     }
 }

@@ -111,7 +111,8 @@ struct ANSIFormatter {
     }
 
     func kv(_ label: String, _ value: String, labelWidth: Int = 18) -> String {
-        padRight(muted(label), to: labelWidth) + value
+        let minWidth = label.isEmpty ? labelWidth : max(labelWidth, visibleWidth(label) + 2)
+        return padRight(muted(label), to: minWidth) + value
     }
 
     static let separatorSentinel = "__BB_PANEL_SEPARATOR__"

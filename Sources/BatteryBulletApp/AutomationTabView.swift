@@ -2,7 +2,8 @@ import SwiftUI
 import BatteryBulletCore
 import BatteryBulletIntelligence
 
-/// Dashboard Tab 3: Context-Aware Smart Profiles, Profile Editor Sheet & Sleep/Clamshell Policies
+/// Dashboard Tab 3: Auto-Switching Smart Profiles, Adaptive Routine Trainer,
+/// Auto Low Power Mode, Profile Editor Sheet & Sleep/Clamshell Policies
 public struct AutomationTabView: View {
     @ObservedObject public var vm: BatteryBulletViewModel
 
@@ -16,14 +17,23 @@ public struct AutomationTabView: View {
     public var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                // Active Match Context Banner
+                // 1. Active Match Context Banner + Auto-Switch Master Toggle & Manual Pin Badge
                 activeMatchBanner
 
-                // Profiles Header & Grid
+                // 2. Two-Column v2.0 Intelligence Row: Adaptive Routine Trainer + Auto Low Power Mode
+                HStack(alignment: .top, spacing: 14) {
+                    routineTrainerCard
+                        .frame(maxWidth: .infinity)
+
+                    lowPowerModeCard
+                        .frame(width: 328)
+                }
+
+                // 3. Profiles Header & Grid
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         MicroLabel("SMART AUTOMATION PROFILES", color: BBColors.textPrimary)
-                        Text("Profiles evaluate by priority using Wi-Fi, USB-C wattage, schedule, calendar & load")
+                        Text("Profiles evaluate by priority using bound charger, Wi-Fi, wattage, schedule, calendar & load")
                             .font(.system(size: 11))
                             .foregroundStyle(BBColors.textSecondary)
                     }
@@ -58,10 +68,10 @@ public struct AutomationTabView: View {
                     }
                 }
 
-                // Sleep & Clamshell Policy Card
+                // 4. Sleep & Clamshell Policy Card
                 sleepPolicyCard
             }
-            .padding(18)
+            .padding(16)
         }
         .sheet(item: $editingProfile) { profile in
             ProfileEditorSheet(
@@ -79,65 +89,267 @@ public struct AutomationTabView: View {
         }
     }
 
-    // MARK: - Active Match Banner
+    // MARK: - 1. Active Match Banner + Auto-Switch Master Control
 
     private var activeMatchBanner: some View {
         let match = vm.activeAutomationMatch
         return InstrumentCard(
             padding: 14,
             showDotGrid: true,
-            accentBorder: match != nil ? BBColors.bypassEmerald : nil
+            accentBorder: vm.manualOverridePinned ? BBColors.thermalAmber : (match != nil ? BBColors.bypassEmerald : nil)
         ) {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill((match != nil ? BBColors.bypassEmerald : BBColors.textTertiary).opacity(0.16))
-                        .frame(width: 40, height: 40)
-                    Image(systemName: match?.profile.icon ?? "sparkles")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(match != nil ? BBColors.bypassEmerald : BBColors.textSecondary)
-                }
+            VStack(spacing: 10) {
+                HStack(spacing: 14) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill((match != nil ? BBColors.bypassEmerald : BBColors.textTertiary).opacity(0.16))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: match?.profile.icon ?? "sparkles")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(match != nil ? BBColors.bypassEmerald : BBColors.textSecondary)
+                    }
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 7) {
-                        MicroLabel("ACTIVE CONTEXT MATCH", color: match != nil ? BBColors.bypassEmerald : BBColors.textSecondary)
-                        if let match {
-                            InstrumentPill("LIMIT \(match.profile.chargeLimit)%", color: BBColors.signalOrange, showDot: false)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 7) {
+                            MicroLabel("ACTIVE CONTEXT MATCH", color: match != nil ? BBColors.bypassEmerald : BBColors.textSecondary)
+                            if let match {
+                                InstrumentPill("LIMIT \(match.profile.chargeLimit)%", color: BBColors.signalOrange, showDot: false)
+                            }
+                            if vm.manualOverridePinned {
+                                InstrumentPill("MANUAL PIN", color: BBColors.thermalAmber)
+                            }
                         }
-                    }
-                    Text(match?.profile.name ?? "Manual Policy Active")
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(BBColors.textPrimary)
-                    Text(match?.reason ?? "No automation rule currently matched · using manual charge settings")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(BBColors.textSecondary)
-                }
-
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 4) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "wifi")
-                            .font(.system(size: 10))
-                            .foregroundStyle(BBColors.voltageCyan)
-                        Text(vm.currentWiFiSSID ?? "No Wi-Fi")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        Text(match?.profile.name ?? "Manual Policy Active")
+                            .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(BBColors.textPrimary)
-                    }
-                    HStack(spacing: 5) {
-                        Image(systemName: "powerplug")
-                            .font(.system(size: 10))
-                            .foregroundStyle(BBColors.signalOrange)
-                        Text(vm.snapshot.adapter.isConnected ? "\(vm.snapshot.adapter.ratedWatts)W Adapter" : "On Battery")
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        Text(vm.manualOverridePinned
+                             ? "Auto-switch paused while manual slider pin is active · clears on unplug or Resume Auto"
+                             : (match?.reason ?? "No automation rule currently matched · using manual charge settings"))
+                            .font(.system(size: 11.5))
                             .foregroundStyle(BBColors.textSecondary)
+                            .lineLimit(2)
+                    }
+
+                    Spacer()
+
+                    VStack(alignment: .trailing, spacing: 6) {
+                        HStack(spacing: 8) {
+                            if vm.manualOverridePinned {
+                                Button("Resume Auto") {
+                                    vm.resumeAutoSwitch()
+                                }
+                                .buttonStyle(PrimarySignalButtonStyle(accent: BBColors.bypassEmerald))
+                                .controlSize(.small)
+                            }
+
+                            Toggle("Auto-Switch", isOn: Binding(
+                                get: { vm.autoSwitchProfiles },
+                                set: { vm.setAutoSwitchEnabled($0) }
+                            ))
+                            .font(.system(size: 11, weight: .semibold))
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        }
+
+                        HStack(spacing: 10) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "wifi")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(BBColors.voltageCyan)
+                                Text(vm.currentWiFiSSID ?? "No Wi-Fi")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(BBColors.textSecondary)
+                            }
+                            HStack(spacing: 4) {
+                                Image(systemName: "powerplug")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(BBColors.signalOrange)
+                                Text(vm.snapshot.adapter.isConnected ? "\(vm.snapshot.adapter.ratedWatts)W Adapter" : "On Battery")
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(BBColors.textSecondary)
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // MARK: - Profile Card
+    // MARK: - 2A. Adaptive Routine Trainer Card
+
+    private var routineTrainerCard: some View {
+        let pred = vm.routinePrediction
+        let confPct = Int(round(pred.confidence * 100))
+
+        return InstrumentCard(padding: 15) {
+            VStack(alignment: .leading, spacing: 11) {
+                CardHeaderRow(
+                    title: "ADAPTIVE ROUTINE TRAINER",
+                    subtitle: "Learned from weekday plug/unplug cadence",
+                    icon: "brain.head.profile",
+                    iconColor: BBColors.bypassEmerald
+                ) {
+                    HStack(spacing: 6) {
+                        InstrumentPill("\(confPct)% CONFIDENCE", color: confPct >= 60 ? BBColors.bypassEmerald : BBColors.thermalAmber, showDot: false)
+                        Button("Apply \(pred.recommendedDeskCap)%") {
+                            vm.setChargeLimit(pred.recommendedDeskCap, isManualUserAction: false)
+                        }
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(BBColors.signalOrange)
+                        .buttonStyle(TactileInstrumentButtonStyle(isActive: true, accent: BBColors.signalOrange, compact: true))
+                    }
+                }
+
+                // 3 Learned Prediction Metrics
+                HStack(spacing: 8) {
+                    routineTile(
+                        label: "NEXT UNPLUG",
+                        value: pred.nextExpectedUnplug.map { formatClock($0) } ?? "Learning…",
+                        accent: BBColors.voltageCyan
+                    )
+                    routineTile(
+                        label: "PRE-CHARGE AT",
+                        value: pred.recommendedPreChargeStart.map { "\(formatClock($0)) → \(pred.targetDeparturePercent)%" } ?? "Standby",
+                        accent: BBColors.signalOrange
+                    )
+                    routineTile(
+                        label: "DESK CAP REC.",
+                        value: "\(pred.recommendedDeskCap)%",
+                        accent: BBColors.bypassEmerald
+                    )
+                }
+
+                // Confidence Meter + Explanation
+                VStack(alignment: .leading, spacing: 5) {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(BBColors.recessedWell)
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [BBColors.voltageCyan, BBColors.bypassEmerald],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                                .frame(width: max(8, geo.size.width * max(0.05, pred.confidence)))
+                        }
+                    }
+                    .frame(height: 5.5)
+
+                    Text(pred.explanation)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(BBColors.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func routineTile(label: String, value: String, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2.5) {
+            Text(label)
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(BBColors.textTertiary)
+            Text(value)
+                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(accent)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(BBColors.recessedWell))
+    }
+
+    private func formatClock(_ date: Date) -> String {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        return df.string(from: date)
+    }
+
+    // MARK: - 2B. Auto Low Power Mode Card
+
+    private var lowPowerModeCard: some View {
+        InstrumentCard(
+            padding: 15,
+            accentBorder: vm.lowPowerModeActive ? BBColors.thermalAmber : nil
+        ) {
+            VStack(alignment: .leading, spacing: 11) {
+                CardHeaderRow(
+                    title: "AUTO LOW POWER MODE",
+                    subtitle: "Automatic macOS pmset saving",
+                    icon: "leaf.fill",
+                    iconColor: BBColors.thermalAmber
+                ) {
+                    InstrumentPill(
+                        vm.lowPowerModeActive ? "LPM ACTIVE" : "STANDBY",
+                        color: vm.lowPowerModeActive ? BBColors.thermalAmber : BBColors.textSecondary,
+                        showDot: vm.lowPowerModeActive
+                    )
+                }
+
+                Toggle("Enable Automatically on Battery", isOn: Binding(
+                    get: { vm.lowPowerPolicy.autoEnableOnBattery },
+                    set: { on in
+                        var p = vm.lowPowerPolicy
+                        p.autoEnableOnBattery = on
+                        vm.setLowPowerPolicy(p)
+                    }
+                ))
+                .font(.system(size: 11.5, weight: .semibold))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                VStack(spacing: 4) {
+                    HStack {
+                        Text("TRIGGER THRESHOLD")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(BBColors.textTertiary)
+                        Spacer()
+                        Text(vm.lowPowerPolicy.batteryThresholdPercent >= 100
+                             ? "On Unplug (100%)"
+                             : "Below \(vm.lowPowerPolicy.batteryThresholdPercent)%")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(BBColors.thermalAmber)
+                    }
+
+                    Slider(
+                        value: Binding(
+                            get: { Double(vm.lowPowerPolicy.batteryThresholdPercent) },
+                            set: { vm.lowPowerPolicy.batteryThresholdPercent = Int($0) }
+                        ),
+                        in: 10...100,
+                        step: 5
+                    ) { editing in
+                        if !editing {
+                            vm.setLowPowerPolicy(vm.lowPowerPolicy)
+                        }
+                    }
+                    .tint(BBColors.thermalAmber)
+                    .controlSize(.small)
+                }
+                .opacity(vm.lowPowerPolicy.autoEnableOnBattery ? 1.0 : 0.45)
+
+                Toggle("Restore Full Power on AC Plug-In", isOn: Binding(
+                    get: { vm.lowPowerPolicy.autoRestoreOnAC },
+                    set: { on in
+                        var p = vm.lowPowerPolicy
+                        p.autoRestoreOnAC = on
+                        vm.setLowPowerPolicy(p)
+                    }
+                ))
+                .font(.system(size: 11, weight: .medium))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .opacity(vm.lowPowerPolicy.autoEnableOnBattery ? 1.0 : 0.45)
+            }
+        }
+    }
+
+    // MARK: - 3. Profile Card
 
     private func profileCard(_ profile: AutomationProfile) -> some View {
         let isMatched = vm.activeAutomationMatch?.profile.id == profile.id
@@ -288,7 +500,7 @@ public struct AutomationTabView: View {
         )
     }
 
-    // MARK: - Sleep & Clamshell Policy Card
+    // MARK: - 4. Sleep & Clamshell Policy Card
 
     private var sleepPolicyCard: some View {
         InstrumentCard(padding: 15) {
@@ -394,7 +606,6 @@ private struct ProfileEditorSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Sheet Header
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     MicroLabel(isNew ? "CREATE AUTOMATION PROFILE" : "EDIT AUTOMATION PROFILE", color: BBColors.signalOrange)
@@ -423,7 +634,6 @@ private struct ProfileEditorSheet: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    // Identity
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 4) {
                             MicroLabel("PROFILE NAME")
@@ -446,7 +656,6 @@ private struct ProfileEditorSheet: View {
                             .textFieldStyle(.roundedBorder)
                     }
 
-                    // Trigger Kind Selector
                     VStack(alignment: .leading, spacing: 8) {
                         MicroLabel("ACTIVATION TRIGGER")
                         Picker("", selection: $profile.trigger.kind) {
@@ -464,7 +673,6 @@ private struct ProfileEditorSheet: View {
                             .background(RoundedRectangle(cornerRadius: 8).fill(BBColors.recessedWell))
                     }
 
-                    // Policy Targets
                     VStack(alignment: .leading, spacing: 8) {
                         MicroLabel("POLICY TARGETS")
                         HStack(spacing: 16) {
@@ -604,7 +812,7 @@ private struct ProfileEditorSheet: View {
             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
 
         case .manual:
-            Text("Activate manually from the Smart Profiles list, CLI (`bb`), or Apple Shortcuts.")
+            Text("Activate manually from the Smart Profiles list, CLI (bb), or Apple Shortcuts.")
                 .font(.system(size: 11))
                 .foregroundStyle(BBColors.textSecondary)
         }

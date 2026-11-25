@@ -8,6 +8,9 @@ func runIntelligenceTests() -> BBTestSuiteResult {
     testLongevityAnalyzer(&r)
     testAutomationEngine(&r)
     testURLSchemeRouter(&r)
+    testRoutineTrainer(&r)
+    testAutoSwitchAndChargerBinding(&r)
+    testURLSchemeRouterV2(&r)
     return r
 }
 
@@ -452,4 +455,236 @@ private func testURLSchemeRouter(_ r: inout BBTestSuiteResult) {
     // Invalid schemes & routes
     r.expect(parse("https://limit?percent=80") == nil, "Non-batterybullet scheme rejected")
     r.expect(parse("batterybullet://unknownaction") == nil, "Unknown action returns nil")
+}
+
+// MARK: - 5. RoutineTrainer & Internal Resistance Tests (v2.0)
+
+private func testRoutineTrainer(_ r: inout BBTestSuiteResult) {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("bb-routine-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let trainer = RoutineTrainer(directory: tempDir)
+
+    // Cold-start baseline before any sessions
+    let initialPred = trainer.predict(now: makeDate(year: 2026, month: 6, day: 15, hour: 7, minute: 0))
+    r.expect(initialPred.confidence == 0.0, "Cold-start routine confidence is 0.0")
+    r.expect(initialPred.nextExpectedUnplug == nil, "Cold-start routine has nil nextExpectedUnplug")
+    r.expect(initialPred.explanation.contains("Collecting routine data"), "Cold-start explanation guides user")
+
+    // Simulate 4 weekday unplug/plug-in cycles on Monday (2026-06-01, 08, 15, 22): unplug 09:00 @ 80%, plug in 12:00 @ 62% (18% drain -> desk cap 70%)
+    for day in [1, 8, 15, 22] {
+        let onAC = makeSnapshot(timestamp: makeDate(year: 2026, month: 6, day: day, hour: 8, minute: 50), soc: 80, external: true)
+        let unplugged = makeSnapshot(timestamp: makeDate(year: 2026, month: 6, day: day, hour: 9, minute: 0), soc: 80, external: false)
+        let pluggedBack = makeSnapshot(timestamp: makeDate(year: 2026, month: 6, day: day, hour: 12, minute: 0), soc: 62, external: true)
+        trainer.observe(snapshot: onAC)
+        trainer.observe(snapshot: unplugged)
+        trainer.observe(snapshot: pluggedBack)
+    }
+
+    // Micro-glitch (< 5 min unplug) must be ignored
+    let glitchStart = makeSnapshot(timestamp: makeDate(year: 2026, month: 6, day: 22, hour: 13, minute: 0), soc: 75, external: false)
+    let glitchEnd = makeSnapshot(timestamp: makeDate(year: 2026, month: 6, day: 22, hour: 13, minute: 2), soc: 75, external: true)
+    trainer.observe(snapshot: glitchStart)
+    trainer.observe(snapshot: glitchEnd)
+
+    r.expect(trainer.totalLearnedSessions() == 4, "RoutineTrainer recorded 4 valid sessions and ignored 2m glitch (got \(trainer.totalLearnedSessions()))")
+    let slots = trainer.routineSlots()
+    r.expect(slots.count == 1, "RoutineTrainer produced 1 Monday RoutineSlot (got \(slots.count))")
+    if let mon = slots.first {
+        r.expect(mon.sampleCount == 4, "Monday slot has sampleCount == 4")
+        r.expect(abs(mon.unplugHour - 9.0) < 0.05, "Monday unplugHour ~ 9.0 (got \(mon.unplugHour))")
+        r.expect(abs(mon.plugInHour - 12.0) < 0.05, "Monday plugInHour ~ 12.0 (got \(mon.plugInHour))")
+        r.expect(abs(mon.typicalDrainPercent - 18.0) < 0.5, "Monday typicalDrainPercent ~ 18% (got \(mon.typicalDrainPercent))")
+    }
+
+    // Verify cold reload from routine.json
+    let reloaded = RoutineTrainer(directory: tempDir)
+    r.expect(reloaded.totalLearnedSessions() == 4, "Reloaded RoutineTrainer restored 4 sessions from routine.json")
+
+    // Predict on Monday at 07:00 -> expects unplug ~09:00 and Just-in-Time pre-charge 45-60m before
+    let mondayMorning = makeDate(year: 2026, month: 6, day: 29, hour: 7, minute: 0)
+    let pred = reloaded.predict(now: mondayMorning)
+    r.expect(pred.recommendedDeskCap == 70, "Light 18% drain recommends 70% desk cap (got \(pred.recommendedDeskCap))")
+    r.expect(pred.confidence >= 0.65, "4 matching sessions produce high confidence (got \(pred.confidence))")
+    if let unplug = pred.nextExpectedUnplug, let preStart = pred.recommendedPreChargeStart {
+        let leadMins = unplug.timeIntervalSince(preStart) / 60.0
+        r.expect(leadMins >= 44.9 && leadMins <= 60.1, "Pre-charge lead time is 45-60m before unplug (got \(leadMins)m)")
+        let hr = Calendar.current.component(.hour, from: unplug)
+        r.expect(hr == 9, "Predicted next unplug hour is 09:00 (got \(hr))")
+    } else {
+        r.expect(false, "Expected non-nil nextExpectedUnplug and recommendedPreChargeStart")
+    }
+
+    // Pure DC internal resistance calculation & outlier filtering
+    if let validR = RoutineTrainer.calculateResistanceMilliohms(
+        voltage1Mv: 12600, current1Ma: -400, temp1C: 28.0,
+        voltage2Mv: 12515, current2Ma: -1400, temp2C: 28.2
+    ) {
+        r.expect(abs(validR.milliohms - 85.0) < 0.1, "R = |85mV / 1000mA| * 1000 == 85.0 mΩ (got \(validR.milliohms))")
+    } else {
+        r.expect(false, "Valid 1000mA step failed resistance calculation")
+    }
+
+    r.expect(
+        RoutineTrainer.calculateResistanceMilliohms(
+            voltage1Mv: 12600, current1Ma: -400, temp1C: 28.0,
+            voltage2Mv: 12570, current2Ma: -700, temp2C: 28.1
+        ) == nil,
+        "Current step < 600mA is rejected"
+    )
+    r.expect(
+        RoutineTrainer.calculateResistanceMilliohms(
+            voltage1Mv: 12600, current1Ma: -400, temp1C: 28.0,
+            voltage2Mv: 12500, current2Ma: -1400, temp2C: 33.0
+        ) == nil,
+        "Unstable temperature step (>2°C) is rejected"
+    )
+    r.expect(
+        RoutineTrainer.calculateResistanceMilliohms(
+            voltage1Mv: 12600, current1Ma: -400, temp1C: 28.0,
+            voltage2Mv: 12595, current2Ma: -1400, temp2C: 28.0
+        ) == nil,
+        "Outlier resistance < 10 mΩ (5 mΩ) is filtered out"
+    )
+    r.expect(
+        RoutineTrainer.calculateResistanceMilliohms(
+            voltage1Mv: 12600, current1Ma: -400, temp1C: 28.0,
+            voltage2Mv: 11800, current2Ma: -1400, temp2C: 28.0
+        ) == nil,
+        "Outlier resistance > 500 mΩ (800 mΩ) is filtered out"
+    )
+
+    // Live snapshot resistance capture + resistance.jsonl persistence
+    let t0 = makeDate(year: 2026, month: 6, day: 29, hour: 10, minute: 0)
+    var p1 = makeSnapshot(timestamp: t0, external: false, tempC: 29.0, cells: [4200, 4200, 4200])
+    p1.powerFlow.batteryCurrentAmps = -0.3
+    var p2 = makeSnapshot(timestamp: t0.addingTimeInterval(5), external: false, tempC: 29.1, cells: [4165, 4165, 4165])
+    p2.powerFlow.batteryCurrentAmps = -1.3 // ΔI = 1000 mA, ΔV = 105 mV -> 105.0 mΩ
+    trainer.observe(snapshot: p1)
+    trainer.observe(snapshot: p2)
+
+    let reloaded2 = RoutineTrainer(directory: tempDir)
+    let rSamples = reloaded2.resistanceSamples()
+    r.expect(rSamples.count == 1, "Persisted and reloaded 1 InternalResistanceSample in resistance.jsonl (got \(rSamples.count))")
+    if let sample = rSamples.first {
+        r.expect(abs(sample.milliohms - 105.0) < 0.2, "Captured resistance sample == 105.0 mΩ (got \(sample.milliohms))")
+    }
+    r.expect(reloaded2.resistanceHealthInterpretation().contains("GOOD"), "105 mΩ interprets as GOOD")
+}
+
+// MARK: - 6. Charger-Bound Profiles & AutoSwitchCoordinator Tests (v2.0)
+
+private func testAutoSwitchAndChargerBinding(_ r: inout BBTestSuiteResult) {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("bb-autoswitch-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let engine = AutomationEngine(directory: tempDir)
+    engine.calendarEventsProvider = { start, end in
+        // Even with a high-priority Travel event present, a charger-bound profile should win!
+        [CalendarEventSummary(title: "Flight 101", location: "Airport", startDate: start.addingTimeInterval(3600))]
+    }
+    engine.wifiSSIDProvider = { nil }
+
+    let profiles = AutomationEngine.defaultProfiles()
+    let nightProfile = profiles.first(where: { $0.name == "Night Quiet" })!
+    let deskProfile = profiles.first(where: { $0.name == "Precision Desk" })!
+
+    let noon = makeDate(year: 2026, month: 6, day: 15, hour: 13, minute: 0)
+    let boundCharger = ChargerFingerprint(
+        signature: "PD-100W-TEST",
+        customName: "Studio GaN 100W",
+        ratedWatts: 100,
+        negotiatedVoltageV: 20.0,
+        negotiatedCurrentA: 5.0,
+        negotiatedWatts: 100.0,
+        boundProfileID: nightProfile.id
+    )
+    let deskSnap = makeSnapshot(timestamp: noon, systemWatts: 14.0, adapterWatts: 100, adapterConnected: true)
+
+    let boundMatch = engine.evaluate(profiles: profiles, snapshot: deskSnap, charger: boundCharger, now: noon)
+    r.expect(boundMatch?.profile.id == nightProfile.id, "Charger boundProfileID takes top priority over Travel Ready P95")
+    r.expect(boundMatch?.reason.contains("Studio GaN 100W") == true, "Bound match reason names the charger")
+
+    // AutoSwitchCoordinator: anti-flap 60s cooldown + manual pin + unplug auto-release
+    engine.calendarEventsProvider = { _, _ in [] }
+    let coordinator = AutoSwitchCoordinator(cooldownSeconds: 60.0, isEnabled: true)
+    let initialPolicy = ChargePolicy(chargeLimit: 80)
+
+    // T=0: switches to Precision Desk (75%)
+    let d1 = coordinator.evaluateSwitch(engine: engine, profiles: profiles, snapshot: deskSnap, currentPolicy: initialPolicy, charger: nil, now: noon)
+    r.expect(d1.shouldApply == true, "First profile switch applies immediately")
+    r.expect(d1.appliedPolicy?.chargeLimit == deskProfile.chargeLimit, "Applied Precision Desk 75% limit")
+
+    // T=+15s: heavy load triggers Studio Heavy Load (65%), blocked by 60s anti-flap cooldown!
+    let heavySnap = makeSnapshot(timestamp: noon.addingTimeInterval(15), systemWatts: 48.0, adapterWatts: 100, adapterConnected: true)
+    let d2 = coordinator.evaluateSwitch(engine: engine, profiles: profiles, snapshot: heavySnap, currentPolicy: d1.appliedPolicy ?? initialPolicy, charger: nil, now: noon.addingTimeInterval(15))
+    r.expect(d2.shouldApply == false, "Profile flip at +15s is blocked by 60s anti-flap cooldown")
+    r.expect(d2.cooldownRemainingSeconds >= 44.0 && d2.cooldownRemainingSeconds <= 46.0, "Cooldown remaining ~45s (got \(d2.cooldownRemainingSeconds))")
+
+    // T=+65s: cooldown elapsed -> Studio Heavy Load applies!
+    let d3 = coordinator.evaluateSwitch(engine: engine, profiles: profiles, snapshot: heavySnap, currentPolicy: d1.appliedPolicy ?? initialPolicy, charger: nil, now: noon.addingTimeInterval(65))
+    r.expect(d3.shouldApply == true && d3.appliedPolicy?.chargeLimit == 65, "Profile flip after 60s cooldown applies Studio Heavy Load (65%)")
+
+    // User manually drags slider -> pinManualOverride pauses auto-switching
+    coordinator.pinManualOverride()
+    let portableSnap = makeSnapshot(timestamp: noon.addingTimeInterval(200), systemWatts: 12.0, adapterWatts: 30, adapterConnected: true)
+    let d4 = coordinator.evaluateSwitch(engine: engine, profiles: profiles, snapshot: portableSnap, currentPolicy: ChargePolicy(chargeLimit: 90), charger: nil, now: noon.addingTimeInterval(200))
+    r.expect(d4.shouldApply == false && d4.isManualOverridePinned == true, "Pinned manual override blocks auto-switching")
+
+    // Charger unplugs and replugs -> automatically unpins manual override!
+    let unpluggedSnap = makeSnapshot(timestamp: noon.addingTimeInterval(210), external: false, systemWatts: 12.0, adapterWatts: 0, adapterConnected: false)
+    _ = coordinator.evaluateSwitch(engine: engine, profiles: profiles, snapshot: unpluggedSnap, currentPolicy: ChargePolicy(chargeLimit: 90), charger: nil, now: noon.addingTimeInterval(210))
+    r.expect(coordinator.manualOverridePinned == false, "Unplugging charger clears manualOverridePinned automatically")
+
+    let repluggedSnap = makeSnapshot(timestamp: noon.addingTimeInterval(270), external: true, systemWatts: 12.0, adapterWatts: 30, adapterConnected: true)
+    let d5 = coordinator.evaluateSwitch(engine: engine, profiles: profiles, snapshot: repluggedSnap, currentPolicy: ChargePolicy(chargeLimit: 90), charger: nil, now: noon.addingTimeInterval(270))
+    r.expect(d5.shouldApply == true && d5.appliedPolicy?.chargeLimit == 85, "After replug, Portable USB-C (85%) auto-applies cleanly")
+}
+
+// MARK: - 7. URLSchemeRouter v2.0 Tests
+
+private func testURLSchemeRouterV2(_ r: inout BBTestSuiteResult) {
+    func parseCmd(_ raw: String) -> DaemonCommand? {
+        guard let url = URL(string: raw) else { return nil }
+        return URLSchemeRouter.parse(url: url)
+    }
+    func parseRoute(_ raw: String) -> URLRouteResult? {
+        guard let url = URL(string: raw) else { return nil }
+        return URLSchemeRouter.parseRoute(url: url)
+    }
+
+    // HUD deep links
+    if case .appAction(.toggleHUD) = parseRoute("batterybullet://hud/toggle") {
+        r.expect(true, "hud/toggle -> .appAction(.toggleHUD)")
+    } else {
+        r.expect(false, "hud/toggle failed")
+    }
+    r.expect(URLSchemeRouter.parseAppAction(url: URL(string: "batterybullet://hud/show")!) == .showHUD, "hud/show -> .showHUD")
+    r.expect(URLSchemeRouter.parseAppAction(url: URL(string: "batterybullet://hud/hide")!) == .hideHUD, "hud/hide -> .hideHUD")
+
+    // Fan control deep links
+    if case .setFanControl(let cfg) = parseCmd("batterybullet://fan?mode=cool&rpm=4200") {
+        r.expect(cfg.enabled == true && cfg.targetRPM == 4200, "fan?mode=cool&rpm=4200 -> enabled 4200 RPM")
+    } else {
+        r.expect(false, "fan?mode=cool&rpm=4200 failed")
+    }
+    if case .setFanControl(let cfg) = parseCmd("batterybullet://fan?mode=auto") {
+        r.expect(cfg.enabled == false, "fan?mode=auto -> disabled (auto)")
+    } else {
+        r.expect(false, "fan?mode=auto failed")
+    }
+
+    // Low Power Mode deep links
+    if case .setLowPowerPolicy(let policy) = parseCmd("batterybullet://lowpower?auto=true&threshold=30") {
+        r.expect(policy.autoEnableOnBattery == true && policy.batteryThresholdPercent == 30 && policy.autoRestoreOnAC == true, "lowpower?auto=true&threshold=30 parsed accurately")
+    } else {
+        r.expect(false, "lowpower?auto=true&threshold=30 failed")
+    }
+    if case .setLowPowerPolicy(let policy) = parseCmd("batterybullet://lowpower?auto=false") {
+        r.expect(policy.autoEnableOnBattery == false, "lowpower?auto=false disables auto LPM")
+    } else {
+        r.expect(false, "lowpower?auto=false failed")
+    }
 }

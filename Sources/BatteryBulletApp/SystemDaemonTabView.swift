@@ -1,8 +1,8 @@
 import SwiftUI
 import BatteryBulletCore
 
-/// Dashboard Tab 5: Privileged Helper Daemon Card, Conflict Detector Panel,
-/// Live Menu Bar Style Visual Picker & Copyable CLI / Shortcuts Hub
+/// Dashboard Tab 5: Privileged Helper Daemon Card, Launch at Login & Floating HUD (⌘⇧B),
+/// Smart Native Notifications, Conflict Detector Panel, Menu Bar Style Picker & CLI/Shortcuts Hub
 public struct SystemDaemonTabView: View {
     @ObservedObject public var vm: BatteryBulletViewModel
 
@@ -16,16 +16,25 @@ public struct SystemDaemonTabView: View {
                 // 1. Privileged Helper Daemon & SMC Capabilities
                 daemonAndSMCCard
 
-                // 2. Conflict Detector Panel
+                // 2. Launch at Login + Floating HUD (⌘⇧B) & Smart Native Notifications
+                HStack(alignment: .top, spacing: 14) {
+                    launchAndHUDCard
+                        .frame(width: 340)
+
+                    smartNotificationsCard
+                        .frame(maxWidth: .infinity)
+                }
+
+                // 3. Conflict Detector Panel
                 conflictDetectorCard
 
-                // 3. Menu Bar Visual Style Picker
+                // 4. Menu Bar Visual Style Picker
                 menuBarStylePickerCard
 
-                // 4. CLI & Apple Shortcuts / Raycast Hub
+                // 5. CLI & Apple Shortcuts / Raycast Hub
                 cliAndShortcutsHubCard
             }
-            .padding(18)
+            .padding(16)
         }
     }
 
@@ -88,7 +97,7 @@ public struct SystemDaemonTabView: View {
                     hwTile(label: "UPTIME", value: vm.isDaemonReachable ? BBFormat.uptime(vm.daemonStatus.uptimeSeconds) : "Standby", accent: BBColors.bypassEmerald)
                 }
 
-                // Detected SMC Keys Grid (shows all detected keys cleanly with zero clipping)
+                // Detected SMC Keys Grid
                 if !caps.detectedSMCKeys.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         MicroLabel("DETECTED APPLESMC KEYS (\(caps.detectedSMCKeys.count))")
@@ -150,7 +159,152 @@ public struct SystemDaemonTabView: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(BBColors.recessedWell))
     }
 
-    // MARK: - 2. Conflict Detector Panel
+    // MARK: - 2A. Launch at Login & Floating Telemetry HUD (⌘⇧B)
+
+    private var launchAndHUDCard: some View {
+        InstrumentCard(padding: 15) {
+            VStack(alignment: .leading, spacing: 12) {
+                CardHeaderRow(
+                    title: "STARTUP & FLOATING HUD",
+                    subtitle: "Login item & global ⌘⇧B mini strip",
+                    icon: "pip.fill",
+                    iconColor: BBColors.signalOrange
+                )
+
+                // Launch at Login (SMAppService)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Launch at Login")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(BBColors.textPrimary)
+                        Text("Start BatteryBullet silently in menu bar via SMAppService")
+                            .font(.system(size: 10))
+                            .foregroundStyle(BBColors.textSecondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { vm.launchAtLoginEnabled },
+                        set: { vm.setLaunchAtLogin($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+                .padding(9)
+                .background(RoundedRectangle(cornerRadius: 8).fill(BBColors.recessedWell))
+
+                Divider().overlay(BBColors.hairline)
+
+                // Floating Telemetry HUD (⌘⇧B)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Global Hotkey ⌘⇧B")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(BBColors.textPrimary)
+                            Text("Toggle floating miniature power HUD from any Space")
+                                .font(.system(size: 10))
+                                .foregroundStyle(BBColors.textSecondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { vm.hudHotkeyEnabled },
+                            set: { vm.setHUDHotkeyEnabled($0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    }
+
+                    Button {
+                        vm.toggleFloatingHUD()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: vm.isHUDVisible ? "eye.slash.fill" : "pip.enter")
+                            Text(vm.isHUDVisible ? "Hide Floating Telemetry HUD" : "Open Floating Telemetry HUD (⌘⇧B)")
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(PrimarySignalButtonStyle(accent: vm.isHUDVisible ? BBColors.textSecondary : BBColors.signalOrange))
+                }
+            }
+        }
+    }
+
+    // MARK: - 2B. Smart Native Notifications Card
+
+    private var smartNotificationsCard: some View {
+        InstrumentCard(padding: 15) {
+            VStack(alignment: .leading, spacing: 11) {
+                CardHeaderRow(
+                    title: "SMART NATIVE NOTIFICATIONS",
+                    subtitle: "Rate-limited macOS alerts — zero spam, critical events only",
+                    icon: "bell.badge.fill",
+                    iconColor: BBColors.voltageCyan
+                ) {
+                    HStack(spacing: 8) {
+                        Button("Test Alert") {
+                            vm.sendTestNotification()
+                        }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(BBColors.textPrimary)
+                        .buttonStyle(TactileInstrumentButtonStyle(compact: true))
+
+                        Toggle("", isOn: Binding(
+                            get: { vm.notificationPrefs.enabled },
+                            set: { on in vm.updateNotificationPrefs { $0.enabled = on } }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    }
+                }
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 7) {
+                    notifToggle("Throttled USB-C Cable", binding: Binding(
+                        get: { vm.notificationPrefs.throttledCableAlert },
+                        set: { v in vm.updateNotificationPrefs { $0.throttledCableAlert = v } }
+                    ))
+                    notifToggle("Heat Guard Triggered", binding: Binding(
+                        get: { vm.notificationPrefs.heatGuardAlert },
+                        set: { v in vm.updateNotificationPrefs { $0.heatGuardAlert = v } }
+                    ))
+                    notifToggle("Runaway Energy Hog", binding: Binding(
+                        get: { vm.notificationPrefs.runawayHogAlert },
+                        set: { v in vm.updateNotificationPrefs { $0.runawayHogAlert = v } }
+                    ))
+                    notifToggle("Travel Top-Up Started", binding: Binding(
+                        get: { vm.notificationPrefs.travelTopUpAlert },
+                        set: { v in vm.updateNotificationPrefs { $0.travelTopUpAlert = v } }
+                    ))
+                    notifToggle("Low Accessory Battery (≤15%)", binding: Binding(
+                        get: { vm.notificationPrefs.lowDeviceBatteryAlert },
+                        set: { v in vm.updateNotificationPrefs { $0.lowDeviceBatteryAlert = v } }
+                    ))
+                }
+                .opacity(vm.notificationPrefs.enabled ? 1.0 : 0.45)
+            }
+        }
+    }
+
+    private func notifToggle(_ title: String, binding: Binding<Bool>) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(BBColors.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Toggle("", isOn: binding)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6.5)
+        .background(RoundedRectangle(cornerRadius: 7).fill(BBColors.recessedWell))
+    }
+
+    // MARK: - 3. Conflict Detector Panel
 
     private var conflictDetectorCard: some View {
         InstrumentCard(padding: 15) {
@@ -223,7 +377,7 @@ public struct SystemDaemonTabView: View {
         }
     }
 
-    // MARK: - 3. Menu Bar Visual Style Picker
+    // MARK: - 4. Menu Bar Visual Style Picker
 
     private var menuBarStylePickerCard: some View {
         InstrumentCard(padding: 15) {
@@ -243,7 +397,6 @@ public struct SystemDaemonTabView: View {
                             vm.showToast("Menu bar style → \(style.displayName)")
                         } label: {
                             VStack(spacing: 8) {
-                                // Simulated miniature macOS menu bar strip
                                 ZStack {
                                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                                         .fill(BBColors.recessedWell)
@@ -280,18 +433,18 @@ public struct SystemDaemonTabView: View {
         }
     }
 
-    // MARK: - 4. CLI & Shortcuts Hub
+    // MARK: - 5. CLI & Shortcuts Hub
 
     private var cliAndShortcutsHubCard: some View {
         let commands: [(String, String, String)] = [
-            ("Live Status (JSON)", "bb status --json", "CLI"),
-            ("Set 80% Charge Limit", "bb limit 80", "CLI"),
-            ("Enable 5% Sailing Band", "bb sail on 5", "CLI"),
-            ("Active Discharge to 60%", "bb discharge --to 60", "CLI"),
+            ("Apple Silicon Rails", "bb rails --json", "CLI"),
+            ("Sleep Forensics", "bb sleep", "CLI"),
+            ("Connected Devices", "bb devices", "CLI"),
+            ("Routine & Resistance", "bb routine", "CLI"),
+            ("Cool-Charge Fan", "bb fan cool", "CLI"),
+            ("Toggle Floating HUD", "batterybullet://hud/toggle", "URL"),
             ("Shortcut: Set 80% Cap", "batterybullet://limit?percent=80", "URL"),
-            ("Shortcut: Top-Up 100%", "batterybullet://topup", "URL"),
-            ("Shortcut: Discharge 60%", "batterybullet://discharge?to=60", "URL"),
-            ("Shortcut: MagSafe Green", "batterybullet://led?mode=green", "URL")
+            ("Shortcut: Auto Low Power", "batterybullet://lowpower?auto=true&threshold=30", "URL")
         ]
 
         return InstrumentCard(padding: 15) {

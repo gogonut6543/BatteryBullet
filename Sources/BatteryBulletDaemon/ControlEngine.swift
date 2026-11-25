@@ -4,21 +4,29 @@ import BatteryBulletCore
 import BatteryBulletHardware
 import BatteryBulletIPC
 
-/// Daemon-side coordinator bridging the pure deterministic `BatteryBulletIPC.ControlEngine`
-/// with live `HardwareTelemetryProvider`, `SMCHardwareController`, `PolicyPersistence`, and `SleepWatcher`.
+/// Daemon-side coordinator bridging the pure deterministic `BatteryBulletIPC.ControlEngine`,
+/// `CoolChargeFanEngine`, and `LowPowerModeEngine` with live `HardwareTelemetryProvider`,
+/// `SMCHardwareController`, `SMCFanController`, `LowPowerModeController`, `PolicyPersistence`, and `SleepWatcher`.
 final class DaemonController: @unchecked Sendable {
-    static let daemonVersion = "1.0.0"
+    static let daemonVersion = "2.0.0"
 
     private let lock = NSLock()
     private let telemetryProvider: HardwareTelemetryProvider
     private let hardwareController: SMCHardwareController
+    private let fanController: SMCFanController
+    private let lowPowerController: LowPowerModeController
     private let policyStore: PolicyPersistence
     private let startTime = Date()
     private let isRunningAsRoot: Bool = (geteuid() == 0)
 
     private var sleepWatcher: SleepWatcher?
     private var engine = ControlEngine()
+    private var fanEngine = CoolChargeFanEngine()
+    private var lowPowerEngine = LowPowerModeEngine()
+
     private var policy: ChargePolicy
+    private var fanConfig: CoolChargeFanConfig
+    private var lowPowerPolicy: LowPowerModePolicy
     private var calibration = CalibrationState()
     private var capabilities: SMCCapabilities
     private var latestTelemetry: BatteryTelemetrySnapshot?
@@ -26,26 +34,43 @@ final class DaemonController: @unchecked Sendable {
     private var lastHardwareAction: String = "Initialized"
     private var lastError: String?
 
+    // Track live v2.0 actuator states
+    private var fanOverrideActive: Bool = false
+    private var lowPowerModeActive: Bool = false
+    private var lastFanError: String?
+    private var lastLowPowerError: String?
+
     // Track last applied hardware state to avoid redundant SMC writes while still periodically refreshing.
     private var lastAppliedInhibit: Bool?
     private var lastAppliedDisableAdapter: Bool?
     private var lastAppliedLED: MagSafeLEDMode?
     /// Last target handed to macOS's own limiter (only used with the `.nativeLimit` backend).
     private var lastAppliedNativeTarget: Int?
+    private var lastAppliedFanRPM: Int?
+    private var lastExternalConnected: Bool?
     private var lastLoggedLEDError: String?
+    private var lastLoggedFanError: String?
+    private var lastLoggedLowPowerError: String?
     private var ticksSinceRefresh: Int = 0
     private let refreshIntervalTicks: Int = 30
 
     init(
         userMode: Bool,
         telemetryProvider: HardwareTelemetryProvider = HardwareTelemetryProvider(),
-        hardwareController: SMCHardwareController = SMCHardwareController()
+        hardwareController: SMCHardwareController = SMCHardwareController(),
+        fanController: SMCFanController = SMCFanController(),
+        lowPowerController: LowPowerModeController = LowPowerModeController()
     ) {
         self.telemetryProvider = telemetryProvider
         self.hardwareController = hardwareController
+        self.fanController = fanController
+        self.lowPowerController = lowPowerController
         self.policyStore = PolicyPersistence(userMode: userMode)
         self.policy = policyStore.load()
+        self.fanConfig = policyStore.loadFanConfig()
+        self.lowPowerPolicy = policyStore.loadLowPowerPolicy()
         self.capabilities = hardwareController.capabilities()
+        self.lowPowerModeActive = lowPowerController.readSystemLowPowerMode(forceRefresh: true)
     }
 
     func attachSleepWatcher(_ watcher: SleepWatcher) {
@@ -54,11 +79,18 @@ final class DaemonController: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Runs a single control loop evaluation and actuates SMC hardware when writable.
+    /// Runs a single control loop evaluation and actuates SMC charging, Cool-Charge fan, and Low Power Mode.
     func tick(forceHardwareRefresh: Bool = false) {
         let snapshot = telemetryProvider.readSnapshot()
         let freshCapabilities = hardwareController.capabilities()
         let now = Date()
+
+        lock.lock()
+        let acChanged = (lastExternalConnected != nil && lastExternalConnected != snapshot.isExternalConnected)
+        lastExternalConnected = snapshot.isExternalConnected
+        lock.unlock()
+
+        let currentSystemLPM = lowPowerController.readSystemLowPowerMode(forceRefresh: forceHardwareRefresh || acChanged)
 
         lock.lock()
         defer { lock.unlock() }
@@ -102,6 +134,16 @@ final class DaemonController: @unchecked Sendable {
             self.lastHardwareAction = "\(decision.actionDescription) [monitoring-only]"
             self.lastError = applied.error
         }
+
+        // Cool-Charge Acoustic Fan evaluation & actuation.
+        applyCoolChargeFan(telemetry: snapshot, force: needsRefresh)
+
+        // Automatic macOS Low Power Mode evaluation & actuation.
+        applyLowPowerMode(
+            telemetry: snapshot,
+            systemLowPowerModeActive: currentSystemLPM,
+            adapterActivelyIsolated: decision.disableAdapter || engine.memory.lastDisableAdapter
+        )
     }
 
     /// Handles incoming IPC commands synchronously and triggers an immediate control tick on mutations.
@@ -253,17 +295,87 @@ final class DaemonController: @unchecked Sendable {
             tick(forceHardwareRefresh: true)
             return mutationResponse("Guided Calibration cancelled")
 
-        case .restoreDefaults:
+        case .setFanControl(let incoming):
+            let sanitized = CoolChargeFanEngine.sanitize(incoming)
             lock.lock()
+            fanConfig = sanitized
+            lastFanError = nil
+            if !sanitized.enabled {
+                fanEngine.resetOverride()
+            }
+            policyStore.saveFanConfig(sanitized)
+            lock.unlock()
+
+            if !sanitized.enabled {
+                restoreAutoFanForSafety(context: "Cool-Charge disabled")
+            }
+            tick(forceHardwareRefresh: true)
+
+            lock.lock()
+            let fanErr = lastFanError
+            lock.unlock()
+            let status = currentStatus()
+            if let fanErr, !fanErr.isEmpty {
+                return DaemonResponse(ok: false, message: fanErr, status: status)
+            }
+            let msg = sanitized.enabled
+                ? String(
+                    format: "Cool-Charge fan enabled (%d RPM, trigger %.1f°C / release %.1f°C)",
+                    sanitized.targetRPM, sanitized.triggerTempC, sanitized.releaseTempC
+                )
+                : "Cool-Charge fan disabled (automatic macOS fan restored)"
+            return DaemonResponse(ok: true, message: msg, status: status)
+
+        case .setLowPowerPolicy(let incoming):
+            let sanitized = LowPowerModeEngine.sanitize(incoming)
+            lock.lock()
+            lowPowerPolicy = sanitized
+            lastLowPowerError = nil
+            lowPowerEngine.resetSessionTrigger()
+            policyStore.saveLowPowerPolicy(sanitized)
+            lock.unlock()
+
+            tick(forceHardwareRefresh: true)
+
+            lock.lock()
+            let lpmErr = lastLowPowerError
+            lock.unlock()
+            let status = currentStatus()
+            if let lpmErr, !lpmErr.isEmpty {
+                return DaemonResponse(ok: false, message: lpmErr, status: status)
+            }
+            let msg = sanitized.autoEnableOnBattery
+                ? "Auto Low Power Mode enabled (≤ \(sanitized.batteryThresholdPercent)% on battery, restore on AC: \(sanitized.autoRestoreOnAC ? "on" : "off"))"
+                : "Auto Low Power Mode disabled"
+            return DaemonResponse(ok: true, message: msg, status: status)
+
+        case .restoreDefaults:
+            let shouldRestoreLPM: Bool
+            lock.lock()
+            shouldRestoreLPM = lowPowerEngine.memory.enabledByBatteryBullet
             policy = ChargePolicy()
+            fanConfig = CoolChargeFanConfig()
+            lowPowerPolicy = LowPowerModePolicy()
             calibration = CalibrationState()
             engine = ControlEngine()
+            fanEngine = CoolChargeFanEngine()
+            lowPowerEngine = LowPowerModeEngine()
+            fanOverrideActive = false
             lastAppliedInhibit = nil
             lastAppliedDisableAdapter = nil
             lastAppliedLED = nil
             lastAppliedNativeTarget = nil
+            lastAppliedFanRPM = nil
+            lastFanError = nil
+            lastLowPowerError = nil
             policyStore.save(policy)
+            policyStore.saveFanConfig(fanConfig)
+            policyStore.saveLowPowerPolicy(lowPowerPolicy)
             lock.unlock()
+
+            if shouldRestoreLPM && isRunningAsRoot {
+                _ = lowPowerController.setSystemLowPowerMode(false)
+            }
             let restoreMsg = restoreNormalHardwareCharging()
             tick(forceHardwareRefresh: true)
             return DaemonResponse(ok: true, message: restoreMsg, status: currentStatus())
@@ -273,12 +385,16 @@ final class DaemonController: @unchecked Sendable {
     func handleWillSleep() {
         lock.lock()
         engine.setSystemSleeping(true)
+        fanEngine.resetOverride()
         let shouldInhibit = policy.isEnabled && policy.sleepPolicy.stopChargingWhenSleeping
         let allowClamshellDischarge = policy.sleepPolicy.allowDischargeInClamshell
         let usesNativeLimit = capabilities.chargeInhibitBackend == .nativeLimit
         lock.unlock()
 
-        // macOS keeps enforcing its own limit while asleep, so there is nothing to write.
+        // CRITICAL SAFETY: Always return fan control to automatic macOS management before sleep.
+        restoreAutoFanForSafety(context: "system sleep")
+
+        // macOS keeps enforcing its own limit while asleep, so there is nothing else to write.
         if usesNativeLimit { return }
 
         if shouldInhibit {
@@ -297,14 +413,20 @@ final class DaemonController: @unchecked Sendable {
         lastAppliedDisableAdapter = nil
         lastAppliedLED = nil
         lastAppliedNativeTarget = nil
+        lastAppliedFanRPM = nil
         lock.unlock()
 
         tick(forceHardwareRefresh: true)
     }
 
-    /// Always called on daemon shutdown so the user is NEVER stranded with adapter isolation active.
+    /// Always called on daemon shutdown so the user is NEVER stranded with manual fan override
+    /// or adapter isolation active.
     func shutdown(restoreNormalCharging: Bool) {
         sleepWatcher?.setPreventSleep(false)
+
+        // CRITICAL SAFETY: Always restore automatic macOS fan control on shutdown.
+        restoreAutoFanForSafety(context: "daemon shutdown")
+
         if capabilities.chargeInhibitBackend == .nativeLimit {
             // The macOS limit keeps working without us; only lift it when asked to restore.
             if restoreNormalCharging {
@@ -323,6 +445,18 @@ final class DaemonController: @unchecked Sendable {
     @discardableResult
     func restoreNormalHardwareCharging() -> String {
         var errors: [String] = []
+
+        // Always restore automatic fan control (F0md = 0x00) alongside charging restore.
+        if case .failure(let e) = fanController.restoreAutoFan() {
+            if isRunningAsRoot {
+                errors.append("fan: \(e.localizedDescription)")
+            }
+        }
+        lock.lock()
+        fanOverrideActive = false
+        lastAppliedFanRPM = nil
+        lock.unlock()
+
         if capabilities.chargeInhibitBackend == .nativeLimit {
             if case .failure(let e) = hardwareController.nativeLimit.apply(target: 100) {
                 errors.append("macOS limit: \(e.localizedDescription)")
@@ -343,7 +477,7 @@ final class DaemonController: @unchecked Sendable {
             }
         }
         if errors.isEmpty {
-            return "Restored defaults and normal macOS charging"
+            return "Restored defaults, automatic fan control, and normal macOS charging"
         }
         return "Restored defaults (hardware note: \(errors.joined(separator: "; ")))"
     }
@@ -363,11 +497,166 @@ final class DaemonController: @unchecked Sendable {
             lastHardwareAction: lastHardwareAction,
             lastError: lastError,
             latestTelemetry: latestTelemetry,
-            smcCapabilities: capabilities
+            smcCapabilities: capabilities,
+            fanControl: fanConfig,
+            fanOverrideActive: fanOverrideActive,
+            lowPowerPolicy: lowPowerPolicy,
+            lowPowerModeActive: lowPowerModeActive
         )
     }
 
     // MARK: - Private Helpers
+
+    /// Unconditionally attempts `F0md = 0x00` automatic fan restore on sleep/shutdown/disable.
+    private func restoreAutoFanForSafety(context: String) {
+        let hadOverride: Bool
+        lock.lock()
+        hadOverride = fanOverrideActive || (lastAppliedFanRPM != nil)
+        fanOverrideActive = false
+        lastAppliedFanRPM = nil
+        fanEngine.resetOverride()
+        lock.unlock()
+
+        // Always issue `restoreAutoFan()` when running as root or when an override was active.
+        if isRunningAsRoot || hadOverride {
+            switch fanController.restoreAutoFan() {
+            case .success:
+                if hadOverride {
+                    DaemonLog.info("Restored automatic macOS fan control on \(context)")
+                }
+            case .failure(let err):
+                if hadOverride {
+                    DaemonLog.warn("Automatic fan restore note on \(context): \(err.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    /// Evaluates `CoolChargeFanEngine` and writes `SMCFanController` (must be called while `lock` is held).
+    private func applyCoolChargeFan(telemetry: BatteryTelemetrySnapshot, force: Bool) {
+        let decision = fanEngine.evaluate(
+            config: fanConfig,
+            telemetry: telemetry,
+            isSystemSleeping: engine.memory.isSystemSleeping
+        )
+
+        if decision.overrideActive, let targetRPM = decision.targetRPM {
+            let needsWrite = force || !fanOverrideActive || lastAppliedFanRPM != targetRPM
+            if needsWrite {
+                switch fanController.setManualTargetRPM(targetRPM) {
+                case .success:
+                    if !fanOverrideActive || lastAppliedFanRPM != targetRPM {
+                        DaemonLog.info(decision.reason)
+                    }
+                    fanOverrideActive = true
+                    lastAppliedFanRPM = targetRPM
+                    lastFanError = nil
+                    lastLoggedFanError = nil
+                case .failure(let err):
+                    let msg = err.localizedDescription
+                    fanOverrideActive = false
+                    lastAppliedFanRPM = nil
+                    lastFanError = msg
+                    if lastLoggedFanError != msg {
+                        lastLoggedFanError = msg
+                        DaemonLog.warn("Cool-Charge fan write failed: \(msg)")
+                    }
+                }
+            }
+        } else {
+            lastFanError = nil
+            if fanOverrideActive || lastAppliedFanRPM != nil {
+                switch fanController.restoreAutoFan() {
+                case .success:
+                    DaemonLog.info(decision.reason)
+                    fanOverrideActive = false
+                    lastAppliedFanRPM = nil
+                    lastLoggedFanError = nil
+                case .failure(let err):
+                    let msg = err.localizedDescription
+                    fanOverrideActive = false
+                    lastAppliedFanRPM = nil
+                    if lastLoggedFanError != msg {
+                        lastLoggedFanError = msg
+                        DaemonLog.warn("Cool-Charge auto-fan restore failed: \(msg)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluates `LowPowerModeEngine` and toggles `/usr/bin/pmset` when root (must be called while `lock` is held).
+    private func applyLowPowerMode(
+        telemetry: BatteryTelemetrySnapshot,
+        systemLowPowerModeActive: Bool,
+        adapterActivelyIsolated: Bool
+    ) {
+        lowPowerModeActive = systemLowPowerModeActive
+        let decision = lowPowerEngine.evaluate(
+            policy: lowPowerPolicy,
+            telemetry: telemetry,
+            systemLowPowerModeActive: systemLowPowerModeActive,
+            adapterActivelyIsolated: adapterActivelyIsolated
+        )
+
+        switch decision.action {
+        case .noChange:
+            lowPowerEngine.commit(decision.updatedMemory)
+            lastLowPowerError = nil
+
+        case .enable:
+            guard isRunningAsRoot else {
+                let msg = LowPowerModeError.notPrivileged.localizedDescription
+                lastLowPowerError = msg
+                if lastLoggedLowPowerError != msg {
+                    lastLoggedLowPowerError = msg
+                    DaemonLog.warn(msg)
+                }
+                return
+            }
+            switch lowPowerController.setSystemLowPowerMode(true) {
+            case .success:
+                lowPowerEngine.commit(decision.updatedMemory)
+                lowPowerModeActive = true
+                lastLowPowerError = nil
+                lastLoggedLowPowerError = nil
+                DaemonLog.info(decision.reason)
+            case .failure(let err):
+                let msg = err.localizedDescription
+                lastLowPowerError = msg
+                if lastLoggedLowPowerError != msg {
+                    lastLoggedLowPowerError = msg
+                    DaemonLog.warn(msg)
+                }
+            }
+
+        case .disable:
+            guard isRunningAsRoot else {
+                let msg = LowPowerModeError.notPrivileged.localizedDescription
+                lastLowPowerError = msg
+                if lastLoggedLowPowerError != msg {
+                    lastLoggedLowPowerError = msg
+                    DaemonLog.warn(msg)
+                }
+                return
+            }
+            switch lowPowerController.setSystemLowPowerMode(false) {
+            case .success:
+                lowPowerEngine.commit(decision.updatedMemory)
+                lowPowerModeActive = false
+                lastLowPowerError = nil
+                lastLoggedLowPowerError = nil
+                DaemonLog.info(decision.reason)
+            case .failure(let err):
+                let msg = err.localizedDescription
+                lastLowPowerError = msg
+                if lastLoggedLowPowerError != msg {
+                    lastLoggedLowPowerError = msg
+                    DaemonLog.warn(msg)
+                }
+            }
+        }
+    }
 
     /// Reports hardware failures truthfully back to IPC clients instead of returning `ok: true`
     /// when a requested charge target or SMC write was rejected by macOS.

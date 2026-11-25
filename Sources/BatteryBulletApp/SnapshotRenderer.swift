@@ -3,7 +3,7 @@ import SwiftUI
 import AppKit
 import BatteryBulletCore
 
-/// Offscreen 2x Retina PNG snapshot renderer for visual verification & Swarm timeline captures.
+/// Offscreen 2x Retina PNG snapshot renderer for sanitized GitHub README screenshots & visual QA.
 @MainActor
 public enum SnapshotRenderer {
     public static func renderAll(to outputDirPath: String, forceDemoMode: Bool) throws {
@@ -13,9 +13,7 @@ public enum SnapshotRenderer {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
 
-        // Create ViewModel (prefers live hardware unless --demo-mode or hardware stub fallback)
         let vm = BatteryBulletViewModel(demoMode: forceDemoMode, initialTab: .power, startPolling: false)
-        // Ensure oscilloscope & longevity have full rich points for inspection if hardware only has 1 live sample so far
         if vm.liveSeries.count < 8 {
             seedOscilloscopeAroundLiveSnapshot(vm: vm)
         }
@@ -23,35 +21,33 @@ public enum SnapshotRenderer {
         // 1. Popover (Dark)
         let popoverDark = MenuBarPopoverView(vm: vm, onOpenDashboard: {}, staticPhase: 0.42)
             .environment(\.colorScheme, .dark)
-        let popDarkURL = outputDir.appendingPathComponent("popover-dark.png")
         try renderView(
             popoverDark,
             fixedWidth: 390,
             fixedHeight: nil,
             appearance: .darkAqua,
-            to: popDarkURL
+            to: outputDir.appendingPathComponent("popover-dark.png")
         )
 
         // 2. Popover (Light)
         let popoverLight = MenuBarPopoverView(vm: vm, onOpenDashboard: {}, staticPhase: 0.42)
             .environment(\.colorScheme, .light)
-        let popLightURL = outputDir.appendingPathComponent("popover-light.png")
         try renderView(
             popoverLight,
             fixedWidth: 390,
             fixedHeight: nil,
             appearance: .aqua,
-            to: popLightURL
+            to: outputDir.appendingPathComponent("popover-light.png")
         )
 
-        // 3. Dashboard — Power Flow (Dark)
+        // 3. Dashboard — Power Flow (Dark: Power Topology, Apple Silicon Rails, Oscilloscope, Hogs/Thermals & Sleep Forensics)
         vm.selectedTab = .power
         let dashPowerDark = DashboardWindowView(vm: vm, staticPhase: 0.42)
             .environment(\.colorScheme, .dark)
         try renderView(
             dashPowerDark,
-            fixedWidth: 1120,
-            fixedHeight: 820,
+            fixedWidth: 1140,
+            fixedHeight: 1140,
             appearance: .darkAqua,
             to: outputDir.appendingPathComponent("dashboard-power-dark.png")
         )
@@ -61,61 +57,61 @@ public enum SnapshotRenderer {
             .environment(\.colorScheme, .light)
         try renderView(
             dashPowerLight,
-            fixedWidth: 1120,
-            fixedHeight: 820,
+            fixedWidth: 1140,
+            fixedHeight: 1140,
             appearance: .aqua,
             to: outputDir.appendingPathComponent("dashboard-power-light.png")
         )
 
-        // 5. Dashboard — Charge & Hardware (Dark)
+        // 5. Dashboard — Charge & Hardware (Dark: Limit, Heat/Discharge, Cool-Charge Fan, MagSafe, Charger Fingerprint, Cell Balance, 5-PDO Matrix)
         vm.selectedTab = .charge
         let dashChargeDark = DashboardWindowView(vm: vm, staticPhase: 0.42)
             .environment(\.colorScheme, .dark)
         try renderView(
             dashChargeDark,
-            fixedWidth: 1120,
-            fixedHeight: 770,
+            fixedWidth: 1140,
+            fixedHeight: 1080,
             appearance: .darkAqua,
             to: outputDir.appendingPathComponent("dashboard-charge-dark.png")
         )
 
-        // 6. Dashboard — Smart Profiles (Dark)
+        // 6. Dashboard — Smart Profiles (Dark: Auto-Switch, Routine Trainer, Auto Low Power Mode & Profiles Grid)
         vm.selectedTab = .profiles
         let dashProfilesDark = DashboardWindowView(vm: vm, staticPhase: 0.42)
             .environment(\.colorScheme, .dark)
         try renderView(
             dashProfilesDark,
-            fixedWidth: 1120,
-            fixedHeight: 780,
+            fixedWidth: 1140,
+            fixedHeight: 1030,
             appearance: .darkAqua,
             to: outputDir.appendingPathComponent("dashboard-profiles-dark.png")
         )
 
-        // 7. Dashboard — Longevity & Health (Dark)
+        // 7. Dashboard — Longevity & Health (Dark: Score, Capacity, 14-Day Trends, Pack Resistance mΩ, Projection & Stress Audit)
         vm.selectedTab = .longevity
         let dashLongevityDark = DashboardWindowView(vm: vm, staticPhase: 0.42)
             .environment(\.colorScheme, .dark)
         try renderView(
             dashLongevityDark,
-            fixedWidth: 1120,
-            fixedHeight: 860,
+            fixedWidth: 1140,
+            fixedHeight: 1040,
             appearance: .darkAqua,
             to: outputDir.appendingPathComponent("dashboard-longevity-dark.png")
         )
 
-        // 8. Dashboard — System & Daemon (Dark)
+        // 8. Dashboard — System & Daemon (Dark: Daemon + SMC Keys, Launch at Login & HUD, Smart Notifications, Conflict Detector, Menu Bar Picker)
         vm.selectedTab = .system
         let dashSystemDark = DashboardWindowView(vm: vm, staticPhase: 0.42)
             .environment(\.colorScheme, .dark)
         try renderView(
             dashSystemDark,
-            fixedWidth: 1120,
-            fixedHeight: 920,
+            fixedWidth: 1140,
+            fixedHeight: 1080,
             appearance: .darkAqua,
             to: outputDir.appendingPathComponent("dashboard-system-dark.png")
         )
 
-        print("Rendered 8 high-DPI snapshots to \(outputDir.path)")
+        print("Rendered 8 high-DPI v2.0 snapshots to \(outputDir.path)")
     }
 
     private static func seedOscilloscopeAroundLiveSnapshot(vm: BatteryBulletViewModel) {
@@ -159,7 +155,6 @@ public enum SnapshotRenderer {
         let hosting = NSHostingView(rootView: rootView)
         hosting.appearance = appearance
 
-        // Compute ideal fitting height when not fixed (e.g. Popover)
         let targetHeight: CGFloat
         if let fixedHeight {
             targetHeight = fixedHeight
@@ -172,7 +167,6 @@ public enum SnapshotRenderer {
         let bounds = NSRect(x: 0, y: 0, width: fixedWidth, height: targetHeight)
         hosting.frame = bounds
 
-        // Create offscreen borderless window so NSVisualEffectView, Swift Charts, and Canvas render with full AppKit pipeline
         let window = NSWindow(
             contentRect: bounds,
             styleMask: [.borderless],
@@ -187,13 +181,11 @@ public enum SnapshotRenderer {
         window.setFrameOrigin(NSPoint(x: -15000, y: -15000))
         window.orderBack(nil)
 
-        // Pump runloop briefly so SwiftUI layout & Swift Charts commit all layers
         hosting.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.18))
         hosting.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
 
-        // Render crisp 2x Retina bitmap
         let scale = 2
         let pixelsW = Int(fixedWidth) * scale
         let pixelsH = Int(targetHeight) * scale
@@ -216,7 +208,6 @@ public enum SnapshotRenderer {
         rep.size = NSSize(width: fixedWidth, height: targetHeight)
 
         hosting.cacheDisplay(in: bounds, to: rep)
-
         window.orderOut(nil)
 
         guard let pngData = rep.representation(using: .png, properties: [:]) else {

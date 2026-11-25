@@ -41,6 +41,11 @@ public struct MenuBarPopoverView: View {
                 )
             }
 
+            // Compact Connected Devices Micro-Bar (when Bluetooth/HID peripherals present)
+            if !vm.connectedDevices.isEmpty {
+                connectedDevicesMicroBar
+            }
+
             // Tactile Charge Limit & Sailing Control Card
             chargeLimitControlCard
 
@@ -72,8 +77,7 @@ public struct MenuBarPopoverView: View {
     // MARK: - Header
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
-            // Precision Wordmark & Hardware Mark
+        VStack(spacing: 7) {
             HStack(spacing: 7) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -84,41 +88,129 @@ public struct MenuBarPopoverView: View {
                         .foregroundStyle(Color.white)
                 }
 
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 5) {
-                        Text("BATTERYBULLET")
-                            .font(.system(size: 11.5, weight: .heavy, design: .monospaced))
-                            .tracking(0.9)
-                            .foregroundStyle(BBColors.textPrimary)
-                        InstrumentPill(vm.statusBadgeText, color: vm.statusBadgeColor)
-                    }
+                Text("BATTERYBULLET")
+                    .font(.system(size: 12, weight: .heavy, design: .monospaced))
+                    .tracking(0.9)
+                    .foregroundStyle(BBColors.textPrimary)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 4)
+
+                // Floating HUD Quick Toggle (⌘⇧B)
+                Button {
+                    vm.toggleFloatingHUD()
+                } label: {
+                    Image(systemName: vm.isHUDVisible ? "pip.fill" : "pip")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(vm.isHUDVisible ? BBColors.signalOrange : BBColors.textSecondary)
+                }
+                .buttonStyle(TactileInstrumentButtonStyle(isActive: vm.isHUDVisible, accent: BBColors.signalOrange, compact: true))
+                .help("Toggle Floating Telemetry HUD (⌘⇧B)")
+
+                Button {
+                    onOpenDashboard()
+                } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(BBColors.signalOrange)
-                        Text(vm.activeProfileDisplayName)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(BBColors.textSecondary)
-                            .lineLimit(1)
+                        Image(systemName: "macwindow")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("Dashboard")
+                            .font(.system(size: 10.5, weight: .semibold))
                     }
+                    .foregroundStyle(BBColors.textPrimary)
                 }
+                .buttonStyle(TactileInstrumentButtonStyle(compact: true))
             }
 
-            Spacer(minLength: 4)
+            HStack(spacing: 6) {
+                InstrumentPill(vm.statusBadgeText, color: vm.statusBadgeColor)
 
-            Button {
-                onOpenDashboard()
-            } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: "macwindow")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("Dashboard")
-                        .font(.system(size: 10.5, weight: .semibold))
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(BBColors.signalOrange)
+                    Text(vm.activeProfileDisplayName)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(BBColors.textSecondary)
+                        .lineLimit(1)
                 }
-                .foregroundStyle(BBColors.textPrimary)
+
+                if vm.manualOverridePinned {
+                    Text("PINNED")
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundStyle(BBColors.thermalAmber)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1.5)
+                        .background(RoundedRectangle(cornerRadius: 3.5).fill(BBColors.thermalAmber.opacity(0.16)))
+                }
+
+                Spacer(minLength: 0)
+
+                Text(vm.snapshot.smcCapabilities.chipModel)
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(BBColors.textTertiary)
             }
-            .buttonStyle(TactileInstrumentButtonStyle(compact: true))
         }
+    }
+
+    // MARK: - Compact Connected Devices Micro-Bar
+
+    private var connectedDevicesMicroBar: some View {
+        HStack(spacing: 6) {
+            ForEach(vm.connectedDevices.prefix(3)) { device in
+                let accent: Color = device.percent <= 15
+                    ? BBColors.alertCrimson
+                    : (device.percent <= 30 ? BBColors.thermalAmber : BBColors.bypassEmerald)
+
+                HStack(spacing: 5) {
+                    Image(systemName: deviceSymbol(for: device.category))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(accent)
+
+                    Text(shortDeviceName(device.name))
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(BBColors.textSecondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 2)
+
+                    Text("\(device.percent)%")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(accent)
+                }
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(BBColors.recessedWell)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(device.percent <= 15 ? BBColors.alertCrimson.opacity(0.45) : BBColors.hairline, lineWidth: 0.75)
+                )
+            }
+        }
+    }
+
+    private func deviceSymbol(for category: DeviceBatteryCategory) -> String {
+        switch category {
+        case .airPods: return "airpodspro"
+        case .keyboard: return "keyboard"
+        case .mouse: return "magicmouse"
+        case .trackpad: return "rectangle.and.hand.point.up.left"
+        case .controller: return "gamecontroller"
+        case .other: return "dot.radiowaves.left.and.right"
+        }
+    }
+
+    private func shortDeviceName(_ name: String) -> String {
+        if name.localizedCaseInsensitiveContains("airpods") { return "AirPods" }
+        let trimmed = name
+            .replacingOccurrences(of: "Apple ", with: "")
+            .replacingOccurrences(of: "Magic ", with: "")
+        if trimmed.count <= 9 { return trimmed }
+        return String(trimmed.prefix(8)) + "…"
     }
 
     // MARK: - Conflict Alert Strip
@@ -275,7 +367,7 @@ public struct MenuBarPopoverView: View {
                     sailingEnabled: vm.policy.sailing.enabled,
                     sailingDrop: vm.policy.sailing.dropPercent,
                     onCommit: { newLimit in
-                        vm.setChargeLimit(newLimit)
+                        vm.setChargeLimit(newLimit, isManualUserAction: true)
                     }
                 )
             }
