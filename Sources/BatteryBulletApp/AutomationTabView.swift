@@ -1,0 +1,612 @@
+import SwiftUI
+import BatteryBulletCore
+import BatteryBulletIntelligence
+
+/// Dashboard Tab 3: Context-Aware Smart Profiles, Profile Editor Sheet & Sleep/Clamshell Policies
+public struct AutomationTabView: View {
+    @ObservedObject public var vm: BatteryBulletViewModel
+
+    @State private var editingProfile: AutomationProfile? = nil
+    @State private var isCreatingNew: Bool = false
+
+    public init(vm: BatteryBulletViewModel) {
+        self.vm = vm
+    }
+
+    public var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                // Active Match Context Banner
+                activeMatchBanner
+
+                // Profiles Header & Grid
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        MicroLabel("SMART AUTOMATION PROFILES", color: BBColors.textPrimary)
+                        Text("Profiles evaluate by priority using Wi-Fi, USB-C wattage, schedule, calendar & load")
+                            .font(.system(size: 11))
+                            .foregroundStyle(BBColors.textSecondary)
+                    }
+                    Spacer()
+                    Button {
+                        isCreatingNew = true
+                        editingProfile = AutomationProfile(
+                            name: "Custom Profile",
+                            subtitle: "Tailored charge & thermal limits",
+                            icon: "bolt.shield",
+                            isEnabled: true,
+                            priority: 60,
+                            trigger: AutomationTrigger(kind: .wifiSSID, wifiSSID: vm.currentWiFiSSID ?? ""),
+                            chargeLimit: 80,
+                            sailingDrop: 5,
+                            sailingEnabled: true,
+                            heatProtectionMaxC: 36.0,
+                            topUpOnMatch: false
+                        )
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "plus")
+                            Text("New Profile")
+                        }
+                    }
+                    .buttonStyle(PrimarySignalButtonStyle())
+                }
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                    ForEach(vm.profiles) { profile in
+                        profileCard(profile)
+                    }
+                }
+
+                // Sleep & Clamshell Policy Card
+                sleepPolicyCard
+            }
+            .padding(18)
+        }
+        .sheet(item: $editingProfile) { profile in
+            ProfileEditorSheet(
+                initialProfile: profile,
+                isNew: isCreatingNew,
+                currentWiFiSSID: vm.currentWiFiSSID,
+                onSave: { updated in
+                    vm.saveProfile(updated)
+                    editingProfile = nil
+                },
+                onCancel: {
+                    editingProfile = nil
+                }
+            )
+        }
+    }
+
+    // MARK: - Active Match Banner
+
+    private var activeMatchBanner: some View {
+        let match = vm.activeAutomationMatch
+        return InstrumentCard(
+            padding: 14,
+            showDotGrid: true,
+            accentBorder: match != nil ? BBColors.bypassEmerald : nil
+        ) {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill((match != nil ? BBColors.bypassEmerald : BBColors.textTertiary).opacity(0.16))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: match?.profile.icon ?? "sparkles")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(match != nil ? BBColors.bypassEmerald : BBColors.textSecondary)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 7) {
+                        MicroLabel("ACTIVE CONTEXT MATCH", color: match != nil ? BBColors.bypassEmerald : BBColors.textSecondary)
+                        if let match {
+                            InstrumentPill("LIMIT \(match.profile.chargeLimit)%", color: BBColors.signalOrange, showDot: false)
+                        }
+                    }
+                    Text(match?.profile.name ?? "Manual Policy Active")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(BBColors.textPrimary)
+                    Text(match?.reason ?? "No automation rule currently matched · using manual charge settings")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(BBColors.textSecondary)
+                }
+
+                Spacer()
+
+                VStack(alignment: .trailing, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "wifi")
+                            .font(.system(size: 10))
+                            .foregroundStyle(BBColors.voltageCyan)
+                        Text(vm.currentWiFiSSID ?? "No Wi-Fi")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(BBColors.textPrimary)
+                    }
+                    HStack(spacing: 5) {
+                        Image(systemName: "powerplug")
+                            .font(.system(size: 10))
+                            .foregroundStyle(BBColors.signalOrange)
+                        Text(vm.snapshot.adapter.isConnected ? "\(vm.snapshot.adapter.ratedWatts)W Adapter" : "On Battery")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(BBColors.textSecondary)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Profile Card
+
+    private func profileCard(_ profile: AutomationProfile) -> some View {
+        let isMatched = vm.activeAutomationMatch?.profile.id == profile.id
+
+        return InstrumentCard(
+            padding: 14,
+            accentBorder: isMatched ? BBColors.bypassEmerald : nil
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: profile.icon)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(isMatched ? BBColors.bypassEmerald : BBColors.signalOrange)
+                        .frame(width: 30, height: 30)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill((isMatched ? BBColors.bypassEmerald : BBColors.signalOrange).opacity(0.14))
+                        )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(profile.name)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(BBColors.textPrimary)
+                                .lineLimit(1)
+                            if isMatched {
+                                InstrumentPill("MATCHED", color: BBColors.bypassEmerald, showDot: false)
+                            }
+                        }
+                        Text(profile.subtitle)
+                            .font(.system(size: 11))
+                            .foregroundStyle(BBColors.textSecondary)
+                            .lineLimit(2)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Toggle("", isOn: Binding(
+                        get: { profile.isEnabled },
+                        set: { _ in vm.toggleProfile(profile) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+
+                // Trigger Summary Pill & Spec Chips
+                HStack(spacing: 6) {
+                    triggerBadge(profile.trigger)
+                    Spacer()
+                    Text("P\(profile.priority)")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(BBColors.textTertiary)
+                }
+
+                HStack(spacing: 8) {
+                    specChip("LIMIT", "\(profile.chargeLimit)%", accent: BBColors.signalOrange)
+                    specChip("SAIL", profile.sailingEnabled ? "-\(profile.sailingDrop)%" : "OFF", accent: BBColors.thermalAmber)
+                    specChip("HEAT", "≤\(Int(profile.heatProtectionMaxC))°C", accent: BBColors.voltageCyan)
+                }
+
+                Divider().overlay(BBColors.hairline)
+
+                HStack(spacing: 8) {
+                    Button("Apply Now") {
+                        vm.applyProfileImmediately(profile)
+                    }
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(BBColors.textPrimary)
+                    .buttonStyle(TactileInstrumentButtonStyle(compact: true))
+
+                    Button("Edit") {
+                        isCreatingNew = false
+                        editingProfile = profile
+                    }
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(BBColors.textSecondary)
+                    .buttonStyle(TactileInstrumentButtonStyle(compact: true))
+
+                    Spacer()
+
+                    Button {
+                        vm.deleteProfile(profile)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(BBColors.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Delete profile")
+                }
+            }
+            .opacity(profile.isEnabled ? 1.0 : 0.56)
+        }
+    }
+
+    private func triggerBadge(_ trigger: AutomationTrigger) -> some View {
+        let (icon, label, color): (String, String, Color) = {
+            switch trigger.kind {
+            case .manual:
+                return ("hand.tap", "Manual Activation", BBColors.textSecondary)
+            case .schedule:
+                let sh = trigger.startHour ?? 9
+                let eh = trigger.endHour ?? 18
+                return ("clock", String(format: "Schedule %02d:00–%02d:00", sh, eh), BBColors.voltageCyan)
+            case .wifiSSID:
+                return ("wifi", "Wi-Fi: \(trigger.wifiSSID ?? "Any")", BBColors.voltageCyan)
+            case .chargerWattage:
+                return ("bolt.fill", "Adapter \(trigger.minChargerWatts ?? 60)–\(trigger.maxChargerWatts ?? 140)W", BBColors.signalOrange)
+            case .calendarEvent:
+                let kw = trigger.calendarKeywords?.prefix(2).joined(separator: ", ") ?? "Travel"
+                return ("calendar", "Calendar: \(kw)", BBColors.bypassEmerald)
+            case .highLoadThermal:
+                return ("flame", "Load ≥ \(Int(trigger.minSystemWatts ?? 35))W", BBColors.thermalAmber)
+            }
+        }()
+
+        return HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 9.5, weight: .semibold))
+            Text(label)
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .lineLimit(1)
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(color.opacity(0.13))
+        )
+    }
+
+    private func specChip(_ label: String, _ value: String, accent: Color) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(BBColors.textTertiary)
+            Text(value)
+                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(accent)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(BBColors.recessedWell)
+        )
+    }
+
+    // MARK: - Sleep & Clamshell Policy Card
+
+    private var sleepPolicyCard: some View {
+        InstrumentCard(padding: 15) {
+            VStack(alignment: .leading, spacing: 12) {
+                CardHeaderRow(
+                    title: "SLEEP & CLAMSHELL HARDWARE POLICY",
+                    subtitle: "Enforced inside root batterybulletd across macOS sleep/wake transitions",
+                    icon: "moon.zzz.fill",
+                    iconColor: BBColors.voltageCyan
+                )
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 10) {
+                    policyToggle(
+                        title: "Stop Charging When Sleeping",
+                        detail: "Maintain SMC inhibit while Mac sleeps so pack never creeps to 100% overnight",
+                        binding: Binding(
+                            get: { vm.policy.sleepPolicy.stopChargingWhenSleeping },
+                            set: { v in vm.updateSleepPolicy { $0.stopChargingWhenSleeping = v } }
+                        )
+                    )
+
+                    policyToggle(
+                        title: "Prevent Sleep During Discharge",
+                        detail: "Hold IOPMAssertion while Active Discharge or Calibration is draining pack",
+                        binding: Binding(
+                            get: { vm.policy.sleepPolicy.disableSleepDuringDischarge },
+                            set: { v in vm.updateSleepPolicy { $0.disableSleepDuringDischarge = v } }
+                        )
+                    )
+
+                    policyToggle(
+                        title: "Allow Discharge in Clamshell",
+                        detail: "Permit active discharge with lid closed on external display (safety floor 15%)",
+                        binding: Binding(
+                            get: { vm.policy.sleepPolicy.allowDischargeInClamshell },
+                            set: { v in vm.updateSleepPolicy { $0.allowDischargeInClamshell = v } }
+                        )
+                    )
+
+                    policyToggle(
+                        title: "Restore Stock Charging on Uninstall",
+                        detail: "Automatically reset all SMC inhibit & LED keys back to Apple defaults on removal",
+                        binding: Binding(
+                            get: { vm.policy.sleepPolicy.restoreChargingOnUninstall },
+                            set: { v in vm.updateSleepPolicy { $0.restoreChargingOnUninstall = v } }
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private func policyToggle(title: String, detail: String, binding: Binding<Bool>) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(BBColors.textPrimary)
+                Text(detail)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(BBColors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+            Toggle("", isOn: binding)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(BBColors.recessedWell.opacity(0.8))
+        )
+    }
+}
+
+// MARK: - Profile Editor Sheet
+
+private struct ProfileEditorSheet: View {
+    @State private var profile: AutomationProfile
+    let isNew: Bool
+    let currentWiFiSSID: String?
+    let onSave: (AutomationProfile) -> Void
+    let onCancel: () -> Void
+
+    @State private var keywordsText: String
+
+    init(
+        initialProfile: AutomationProfile,
+        isNew: Bool,
+        currentWiFiSSID: String?,
+        onSave: @escaping (AutomationProfile) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self._profile = State(initialValue: initialProfile)
+        self.isNew = isNew
+        self.currentWiFiSSID = currentWiFiSSID
+        self.onSave = onSave
+        self.onCancel = onCancel
+        self._keywordsText = State(initialValue: (initialProfile.trigger.calendarKeywords ?? ["Flight", "Airport", "Offsite"]).joined(separator: ", "))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Sheet Header
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    MicroLabel(isNew ? "CREATE AUTOMATION PROFILE" : "EDIT AUTOMATION PROFILE", color: BBColors.signalOrange)
+                    Text(profile.name.isEmpty ? "Untitled Profile" : profile.name)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(BBColors.textPrimary)
+                }
+                Spacer()
+                Button("Cancel") { onCancel() }
+                    .buttonStyle(TactileInstrumentButtonStyle(compact: true))
+                Button("Save Profile") {
+                    if profile.trigger.kind == .calendarEvent {
+                        profile.trigger.calendarKeywords = keywordsText
+                            .split(separator: ",")
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                    }
+                    onSave(profile)
+                }
+                .buttonStyle(PrimarySignalButtonStyle())
+            }
+            .padding(16)
+            .background(BBColors.sidebarBackdrop)
+
+            Divider().overlay(BBColors.hairline)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Identity
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            MicroLabel("PROFILE NAME")
+                            TextField("e.g. Studio Desk", text: $profile.name)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            MicroLabel("PRIORITY (1–100)")
+                            Stepper(value: $profile.priority, in: 1...100, step: 5) {
+                                Text("\(profile.priority)")
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            }
+                        }
+                        .frame(width: 120)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        MicroLabel("DESCRIPTION")
+                        TextField("Short description", text: $profile.subtitle)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    // Trigger Kind Selector
+                    VStack(alignment: .leading, spacing: 8) {
+                        MicroLabel("ACTIVATION TRIGGER")
+                        Picker("", selection: $profile.trigger.kind) {
+                            Text("Wi-Fi SSID").tag(AutomationTriggerKind.wifiSSID)
+                            Text("Schedule").tag(AutomationTriggerKind.schedule)
+                            Text("Charger W").tag(AutomationTriggerKind.chargerWattage)
+                            Text("Calendar").tag(AutomationTriggerKind.calendarEvent)
+                            Text("High Load").tag(AutomationTriggerKind.highLoadThermal)
+                            Text("Manual").tag(AutomationTriggerKind.manual)
+                        }
+                        .pickerStyle(.segmented)
+
+                        triggerDetailEditor
+                            .padding(11)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(BBColors.recessedWell))
+                    }
+
+                    // Policy Targets
+                    VStack(alignment: .leading, spacing: 8) {
+                        MicroLabel("POLICY TARGETS")
+                        HStack(spacing: 16) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Charge Limit: \(profile.chargeLimit)%")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(profile.chargeLimit) },
+                                        set: { profile.chargeLimit = Int($0) }
+                                    ),
+                                    in: 20...100,
+                                    step: 5
+                                )
+                                .tint(BBColors.signalOrange)
+                            }
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Heat Max: \(Int(profile.heatProtectionMaxC))°C")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                Slider(value: $profile.heatProtectionMaxC, in: 32...44, step: 1)
+                                    .tint(BBColors.thermalAmber)
+                            }
+                        }
+
+                        HStack(spacing: 18) {
+                            Toggle("Sailing Band (-\(profile.sailingDrop)%)", isOn: $profile.sailingEnabled)
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                            Stepper("", value: $profile.sailingDrop, in: 2...25)
+                                .labelsHidden()
+                                .disabled(!profile.sailingEnabled)
+                            Spacer()
+                            Toggle("Auto Top-Up 100% on Match", isOn: $profile.topUpOnMatch)
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
+                    }
+                }
+                .padding(16)
+            }
+        }
+        .frame(width: 540, height: 470)
+        .background(BBColors.windowBackdrop)
+    }
+
+    @ViewBuilder
+    private var triggerDetailEditor: some View {
+        switch profile.trigger.kind {
+        case .wifiSSID:
+            HStack(spacing: 8) {
+                TextField(
+                    "Wi-Fi Network Name (SSID)",
+                    text: Binding(
+                        get: { profile.trigger.wifiSSID ?? "" },
+                        set: { profile.trigger.wifiSSID = $0 }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+
+                Button("Use Current Wi-Fi") {
+                    profile.trigger.wifiSSID = currentWiFiSSID ?? "Studio-5GHz"
+                }
+                .buttonStyle(TactileInstrumentButtonStyle(isActive: true, accent: BBColors.voltageCyan, compact: true))
+                .foregroundStyle(BBColors.voltageCyan)
+            }
+
+        case .schedule:
+            HStack(spacing: 14) {
+                Stepper(
+                    "Start: \(String(format: "%02d:00", profile.trigger.startHour ?? 9))",
+                    value: Binding(
+                        get: { profile.trigger.startHour ?? 9 },
+                        set: { profile.trigger.startHour = $0 }
+                    ),
+                    in: 0...23
+                )
+                Stepper(
+                    "End: \(String(format: "%02d:00", profile.trigger.endHour ?? 18))",
+                    value: Binding(
+                        get: { profile.trigger.endHour ?? 18 },
+                        set: { profile.trigger.endHour = $0 }
+                    ),
+                    in: 0...23
+                )
+            }
+            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+
+        case .chargerWattage:
+            HStack(spacing: 14) {
+                Stepper(
+                    "Min: \(profile.trigger.minChargerWatts ?? 65)W",
+                    value: Binding(
+                        get: { profile.trigger.minChargerWatts ?? 65 },
+                        set: { profile.trigger.minChargerWatts = $0 }
+                    ),
+                    in: 15...140,
+                    step: 5
+                )
+                Stepper(
+                    "Max: \(profile.trigger.maxChargerWatts ?? 140)W",
+                    value: Binding(
+                        get: { profile.trigger.maxChargerWatts ?? 140 },
+                        set: { profile.trigger.maxChargerWatts = $0 }
+                    ),
+                    in: 20...240,
+                    step: 5
+                )
+            }
+            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+
+        case .calendarEvent:
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("Keywords (comma-separated: Flight, Airport, Offsite)", text: $keywordsText)
+                    .textFieldStyle(.roundedBorder)
+                Stepper(
+                    "Lead time before event: \(profile.trigger.calendarLeadHours ?? 3) hours",
+                    value: Binding(
+                        get: { profile.trigger.calendarLeadHours ?? 3 },
+                        set: { profile.trigger.calendarLeadHours = $0 }
+                    ),
+                    in: 1...12
+                )
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+            }
+
+        case .highLoadThermal:
+            Stepper(
+                "Trigger when sustained system draw ≥ \(Int(profile.trigger.minSystemWatts ?? 35))W",
+                value: Binding(
+                    get: { profile.trigger.minSystemWatts ?? 35 },
+                    set: { profile.trigger.minSystemWatts = $0 }
+                ),
+                in: 15...100,
+                step: 5
+            )
+            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+
+        case .manual:
+            Text("Activate manually from the Smart Profiles list, CLI (`bb`), or Apple Shortcuts.")
+                .font(.system(size: 11))
+                .foregroundStyle(BBColors.textSecondary)
+        }
+    }
+}

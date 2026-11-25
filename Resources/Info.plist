@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>BatteryBullet</string>
+	<key>CFBundleExecutable</key>
+	<string>BatteryBulletApp</string>
+	<key>CFBundleIconFile</key>
+	<string>BatteryBullet</string>
+	<key>CFBundleIconName</key>
+	<string>BatteryBullet</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.batterybullet.app</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>BatteryBullet</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.batterybullet.url</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>batterybullet</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>BatteryBullet optionally checks upcoming calendar events for travel keywords (such as flights or offsites) to automatically top up your battery to 100% before departure. Calendar data never leaves your Mac.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>BatteryBullet optionally checks upcoming calendar events for travel keywords to automatically top up your battery to 100% before departure. Calendar data never leaves your Mac.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 BatteryBullet. All rights reserved.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>macOS requires location permission to read the current Wi-Fi network name (SSID) for optional location-based charging profiles (for example, Office vs. Home). BatteryBullet never tracks, stores, or shares your location.</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+</dict>
+</plist>
