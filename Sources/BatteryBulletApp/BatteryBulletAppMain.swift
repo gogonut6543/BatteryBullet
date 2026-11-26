@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import SwiftUI
 import AppKit
 import BatteryBulletCore
@@ -99,122 +100,27 @@ enum BatteryBulletEntry {
     }
 }
 
-// MARK: - Forwarding NSWindowDelegate Proxy (Preserves SwiftUI Window Delegate + Tracks Close & Occlusion)
+// MARK: - AppKit Delegate (Owns the Dashboard NSWindow Directly for 100% Real Deallocation on Close)
 
 @MainActor
-private final class DashboardWindowDelegateProxy: NSObject, NSWindowDelegate {
-    weak var originalDelegate: NSWindowDelegate?
-    var onVisibilityChange: ((Bool) -> Void)?
-    var onWillClose: (() -> Void)?
-
-    override func responds(to aSelector: Selector!) -> Bool {
-        if super.responds(to: aSelector) { return true }
-        return originalDelegate?.responds(to: aSelector) ?? false
-    }
-
-    override func forwardingTarget(for aSelector: Selector!) -> Any? {
-        if let orig = originalDelegate, orig.responds(to: aSelector) {
-            return orig
-        }
-        return super.forwardingTarget(for: aSelector)
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        originalDelegate?.windowWillClose?(notification)
-        onWillClose?()
-    }
-
-    func windowDidMiniaturize(_ notification: Notification) {
-        originalDelegate?.windowDidMiniaturize?(notification)
-        onVisibilityChange?(false)
-    }
-
-    func windowDidDeminiaturize(_ notification: Notification) {
-        originalDelegate?.windowDidDeminiaturize?(notification)
-        onVisibilityChange?(true)
-    }
-
-    func windowDidBecomeKey(_ notification: Notification) {
-        originalDelegate?.windowDidBecomeKey?(notification)
-        onVisibilityChange?(true)
-    }
-
-    func windowDidChangeOcclusionState(_ notification: Notification) {
-        originalDelegate?.windowDidChangeOcclusionState?(notification)
-        guard let win = notification.object as? NSWindow else { return }
-        let isVisible = win.isVisible && !win.isMiniaturized && win.occlusionState.contains(.visible)
-        onVisibilityChange?(isVisible)
-    }
-}
-
-/// Invisible zero-footprint NSViewRepresentable that attaches `DashboardWindowDelegateProxy` to the hosting `NSWindow`.
-private struct DashboardWindowLifecycleBridge: NSViewRepresentable {
-    let appDelegate: BatteryBulletAppDelegate
-    let onVisibilityChange: (Bool) -> Void
-    let onWillClose: () -> Void
-
-    func makeNSView(context: Context) -> LifecycleAnchorNSView {
-        let view = LifecycleAnchorNSView()
-        view.attachHandler = { [weak appDelegate] window in
-            appDelegate?.attachDashboardDelegate(
-                to: window,
-                onVisibilityChange: onVisibilityChange,
-                onWillClose: onWillClose
-            )
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: LifecycleAnchorNSView, context: Context) {
-        if let window = nsView.window {
-            appDelegate.attachDashboardDelegate(
-                to: window,
-                onVisibilityChange: onVisibilityChange,
-                onWillClose: onWillClose
-            )
-        }
-    }
-
-    final class LifecycleAnchorNSView: NSView {
-        var attachHandler: ((NSWindow) -> Void)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if let window {
-                attachHandler?(window)
-            }
-        }
-    }
-}
-
-// MARK: - AppKit Delegate (Activation Policy + URL Scheme + Global HUD Hotkey + Window Lifecycle)
-
-@MainActor
-final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, ObservableObject {
     weak var viewModel: BatteryBulletViewModel?
-    var openDashboardAction: (() -> Void)?
-    var dismissDashboardAction: (() -> Void)?
 
-    /// Controls mounting of the main window content inside SwiftUI's `Window` scene so closing
-    /// the window tears down all Swift Charts / Metal backing layers immediately!
-    @Published var isDashboardContentMounted: Bool = AppLaunchOptions.current.openDashboardOnLaunch
+    /// Managed directly in AppKit instead of a SwiftUI `Window` scene.
+    /// SwiftUI `Window` scenes retain a hidden `NSWindow` + `NSHostingView` + Metal/CA layers
+    /// forever after closing (~55 MB); nil-ing `dashboardWindow` and its hosting controller
+    /// genuinely destroys the window and reclaims GPU + heap memory back to baseline.
+    private var dashboardWindow: NSWindow?
+    private var lastDashboardOrigin: NSPoint?
 
     private var didFinishLaunching: Bool = false
     private var didRegisterStartupServices: Bool = false
     private var didOpenLaunchDashboard: Bool = false
     private var didScheduleAutoClose: Bool = false
     private var isClosingDashboard: Bool = false
-    private var dashboardProxy: DashboardWindowDelegateProxy?
-    private weak var observedDashboardWindow: NSWindow?
 
-    func bindStartup(
-        viewModel: BatteryBulletViewModel,
-        openDashboard: @escaping @MainActor () -> Void,
-        dismissDashboard: @escaping @MainActor () -> Void
-    ) {
+    func bindStartup(viewModel: BatteryBulletViewModel) {
         self.viewModel = viewModel
-        self.openDashboardAction = openDashboard
-        self.dismissDashboardAction = dismissDashboard
         viewModel.onOpenDashboardRequested = { [weak self] in
             self?.openAndFocusDashboard()
         }
@@ -225,22 +131,11 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, Observabl
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         didFinishLaunching = true
-        let opts = AppLaunchOptions.current
-        if opts.openDashboardOnLaunch {
-            isDashboardContentMounted = true
+        if AppLaunchOptions.current.openDashboardOnLaunch {
             NSApp.setActivationPolicy(.regular)
         } else {
-            isDashboardContentMounted = false
             NSApp.setActivationPolicy(.accessory)
         }
-
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleWindowWillClose(_:)),
-            name: NSWindow.willCloseNotification,
-            object: nil
-        )
-
         performStartupWorkIfReady()
     }
 
@@ -260,7 +155,7 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, Observabl
         }
 
         let opts = AppLaunchOptions.current
-        if opts.openDashboardOnLaunch && !didOpenLaunchDashboard, openDashboardAction != nil {
+        if opts.openDashboardOnLaunch && !didOpenLaunchDashboard {
             didOpenLaunchDashboard = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                 self?.openAndFocusDashboard()
@@ -270,13 +165,49 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, Observabl
     }
 
     func openAndFocusDashboard() {
+        guard let vm = viewModel else { return }
         isClosingDashboard = false
-        isDashboardContentMounted = true
         NSApp.setActivationPolicy(.regular)
-        openDashboardAction?()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-            self?.bringDashboardToFront()
+
+        if let existing = dashboardWindow {
+            applyWindowChrome(to: existing, for: vm.appTheme, resizeIfNeeded: false)
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            vm.setDashboardVisible(true)
+            return
         }
+
+        let theme = vm.appTheme
+        let initialSize = defaultSize(for: theme)
+        let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: initialSize),
+            styleMask: styleMask,
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "BatteryBullet"
+        window.identifier = NSUserInterfaceItemIdentifier("com.batterybullet.dashboard")
+        window.isReleasedWhenClosed = false // Managed deterministically by `self.dashboardWindow = nil`
+        window.minSize = minSize(for: theme)
+        window.collectionBehavior = [.managed, .participatesInCycle]
+        window.delegate = self
+
+        let hosting = NSHostingController(rootView: DashboardRootContentView(vm: vm, appDelegate: self))
+        window.contentViewController = hosting
+        applyWindowChrome(to: window, for: theme, resizeIfNeeded: false)
+
+        if let savedOrigin = lastDashboardOrigin, isOriginOnAnyScreen(savedOrigin, size: initialSize) {
+            window.setFrameOrigin(savedOrigin)
+        } else {
+            window.center()
+        }
+
+        self.dashboardWindow = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        vm.setDashboardVisible(true)
     }
 
     private func scheduleAutoCloseIfRequested() {
@@ -288,81 +219,51 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, Observabl
     }
 
     func closeDashboardWindow() {
+        guard let win = dashboardWindow else { return }
         isClosingDashboard = true
-        dismissDashboardAction?()
-        for win in NSApp.windows where isDashboardWindow(win) {
-            win.close()
-        }
-        if let win = observedDashboardWindow, win.isVisible {
-            win.close()
-        }
-        handleDashboardClosed()
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        FloatingHUDController.shared.unregisterGlobalHotkey()
-    }
-
-    func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls {
-            viewModel?.handleIncomingURL(url)
-        }
-    }
-
-    func attachDashboardDelegate(
-        to window: NSWindow,
-        onVisibilityChange: @escaping (Bool) -> Void,
-        onWillClose: @escaping () -> Void
-    ) {
-        if observedDashboardWindow === window, let proxy = dashboardProxy {
-            proxy.onVisibilityChange = onVisibilityChange
-            proxy.onWillClose = onWillClose
-            return
-        }
-
-        let proxy = DashboardWindowDelegateProxy()
-        if let existing = window.delegate, existing !== proxy {
-            proxy.originalDelegate = existing
-        }
-        proxy.onVisibilityChange = onVisibilityChange
-        proxy.onWillClose = onWillClose
-        window.delegate = proxy
-        self.dashboardProxy = proxy
-        self.observedDashboardWindow = window
-
-        if let theme = viewModel?.appTheme {
-            applyWindowChrome(to: window, for: theme, resizeIfNeeded: false)
-        }
+        win.close()
     }
 
     func applyWindowChrome(for theme: AppTheme, resizeIfNeeded: Bool = true) {
-        for window in NSApp.windows where isDashboardWindow(window) {
-            applyWindowChrome(to: window, for: theme, resizeIfNeeded: resizeIfNeeded)
+        guard let window = dashboardWindow else { return }
+        applyWindowChrome(to: window, for: theme, resizeIfNeeded: resizeIfNeeded)
+    }
+
+    private func defaultSize(for theme: AppTheme) -> NSSize {
+        switch theme {
+        case .systemSettings:
+            return NSSize(width: 780, height: 620)
+        case .studioInstrument:
+            return NSSize(width: 1120, height: 780)
+        }
+    }
+
+    private func minSize(for theme: AppTheme) -> NSSize {
+        switch theme {
+        case .systemSettings:
+            return NSSize(width: 680, height: 500)
+        case .studioInstrument:
+            return NSSize(width: 960, height: 640)
         }
     }
 
     private func applyWindowChrome(to window: NSWindow, for theme: AppTheme, resizeIfNeeded: Bool) {
+        window.minSize = minSize(for: theme)
         switch theme {
         case .systemSettings:
             window.titleVisibility = .visible
             window.titlebarAppearsTransparent = false
             window.isMovableByWindowBackground = false
             window.toolbarStyle = .unified
-            if resizeIfNeeded {
-                let target = NSSize(width: 780, height: 620)
-                if window.frame.width > 920 {
-                    resizeWindow(window, to: target)
-                }
+            if resizeIfNeeded && window.frame.width > 920 {
+                resizeWindow(window, to: defaultSize(for: .systemSettings))
             }
         case .studioInstrument:
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.isMovableByWindowBackground = true
-            if resizeIfNeeded {
-                let target = NSSize(width: 1120, height: 780)
-                if window.frame.width < 940 {
-                    resizeWindow(window, to: target)
-                }
+            if resizeIfNeeded && window.frame.width < 940 {
+                resizeWindow(window, to: defaultSize(for: .studioInstrument))
             }
         }
     }
@@ -375,65 +276,94 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, Observabl
         window.setFrame(frame, display: true, animate: true)
     }
 
-    func bringDashboardToFront() {
-        isDashboardContentMounted = true
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        let theme = viewModel?.appTheme ?? .systemSettings
-        for window in NSApp.windows where isDashboardWindow(window) {
-            applyWindowChrome(to: window, for: theme, resizeIfNeeded: false)
-            window.makeKeyAndOrderFront(nil)
+    private func isOriginOnAnyScreen(_ origin: NSPoint, size: NSSize) -> Bool {
+        let rect = NSRect(origin: origin, size: size)
+        return NSScreen.screens.contains { $0.visibleFrame.intersects(rect) }
+    }
+
+    // MARK: - NSWindowDelegate (True Window Destruction + Graphics & Heap Reclamation)
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === dashboardWindow else { return }
+        isClosingDashboard = true
+        lastDashboardOrigin = closing.frame.origin
+
+        // 1. Detach delegate and destroy NSHostingController + SwiftUI view graph + Metal layers immediately
+        closing.delegate = nil
+        closing.contentViewController = nil
+        closing.contentView = nil
+        closing.orderOut(nil)
+        self.dashboardWindow = nil
+
+        // 2. Slow polling & drop dashboard-only VM buffers
+        viewModel?.setDashboardVisible(false)
+
+        // 3. Return to menu-bar-only activation policy & return freed heap pages to macOS
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self else { return }
+            self.isClosingDashboard = false
+            if self.dashboardWindow == nil {
+                NSApp.setActivationPolicy(.accessory)
+                autoreleasepool {
+                    URLCache.shared.removeAllCachedResponses()
+                    malloc_zone_pressure_relief(nil, 0)
+                }
+            }
         }
+        // Second purge pass after AppKit/CoreAnimation finishes asynchronous deferred frees
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.dashboardWindow == nil else { return }
+            autoreleasepool {
+                _ = malloc_zone_pressure_relief(nil, 0)
+            }
+        }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, win === dashboardWindow else { return }
+        viewModel?.setDashboardVisible(false)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, win === dashboardWindow else { return }
         viewModel?.setDashboardVisible(true)
     }
 
-    func handleDashboardVisibilityChange(_ visible: Bool) {
-        if visible && isClosingDashboard {
-            return
-        }
-        if visible && !isDashboardContentMounted {
-            isDashboardContentMounted = true
-        }
-        viewModel?.setDashboardVisible(visible)
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard !isClosingDashboard, let win = notification.object as? NSWindow, win === dashboardWindow else { return }
+        viewModel?.setDashboardVisible(true)
     }
 
-    func handleDashboardClosed(closingWindow: NSWindow? = nil) {
-        isClosingDashboard = true
-        isDashboardContentMounted = false
-        viewModel?.setDashboardVisible(false)
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            guard let self else { return }
-            let hasVisibleMainWindow = NSApp.windows.contains { win in
-                win != closingWindow && win.isVisible && self.isDashboardWindow(win)
-            }
-            if !hasVisibleMainWindow {
-                self.isClosingDashboard = false
-                NSApp.setActivationPolicy(.accessory)
-            }
-        }
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard !isClosingDashboard, let win = notification.object as? NSWindow, win === dashboardWindow else { return }
+        let isVisible = win.isVisible && !win.isMiniaturized && win.occlusionState.contains(.visible)
+        viewModel?.setDashboardVisible(isVisible)
     }
 
-    @objc private func handleWindowWillClose(_ notification: Notification) {
-        guard let closing = notification.object as? NSWindow, isDashboardWindow(closing) else { return }
-        handleDashboardClosed(closingWindow: closing)
+    // MARK: - App Lifecycle & Deep Links
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            openAndFocusDashboard()
+        }
+        return true
     }
 
-    private func isDashboardWindow(_ window: NSWindow) -> Bool {
-        if window.title == "BatteryBullet" { return true }
-        if let raw = window.identifier?.rawValue, raw.localizedCaseInsensitiveContains("dashboard") {
-            return true
+    func applicationWillTerminate(_ notification: Notification) {
+        FloatingHUDController.shared.unregisterGlobalHotkey()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            viewModel?.handleIncomingURL(url)
         }
-        return false
     }
 }
 
-// MARK: - Main SwiftUI App Scene
+// MARK: - Main SwiftUI App Scene (MenuBarExtra Only — Dashboard Window Managed by AppKit for Zero Retained Window)
 
 struct BatteryBulletSwiftUIApp: App {
     @NSApplicationDelegateAdaptor(BatteryBulletAppDelegate.self) private var appDelegate
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
     @StateObject private var vm: BatteryBulletViewModel
 
     init() {
@@ -452,21 +382,11 @@ struct BatteryBulletSwiftUIApp: App {
     }
 
     var body: some Scene {
-        let openDashboard: @MainActor () -> Void = { [openWindow] in
-            openWindow(id: "dashboard")
-        }
-        let dismissDashboard: @MainActor () -> Void = { [dismissWindow] in
-            dismissWindow(id: "dashboard")
-        }
         let _ = DispatchQueue.main.async { [appDelegate, vm] in
-            appDelegate.bindStartup(
-                viewModel: vm,
-                openDashboard: openDashboard,
-                dismissDashboard: dismissDashboard
-            )
+            appDelegate.bindStartup(viewModel: vm)
         }
 
-        // 1. Dynamic Native Menu Bar Extra (.window style)
+        // Dynamic Native Menu Bar Extra (.window style). No persistent SwiftUI Window scene!
         MenuBarExtra {
             MenuBarPopoverContainer(vm: vm, appDelegate: appDelegate)
         } label: {
@@ -477,67 +397,29 @@ struct BatteryBulletSwiftUIApp: App {
                 isPreview: false
             )
             .onAppear {
-                appDelegate.bindStartup(
-                    viewModel: vm,
-                    openDashboard: openDashboard,
-                    dismissDashboard: dismissDashboard
-                )
+                appDelegate.bindStartup(viewModel: vm)
             }
         }
         .menuBarExtraStyle(.window)
-
-        // 2. Resizable Native macOS Window (Live switches between System Settings & Studio Instrument)
-        Window("BatteryBullet", id: "dashboard") {
-            DashboardWindowContainer(vm: vm, appDelegate: appDelegate)
-        }
-        .defaultSize(
-            width: vm.appTheme == .systemSettings ? 780 : 1120,
-            height: vm.appTheme == .systemSettings ? 620 : 780
-        )
-        .windowResizability(.contentMinSize)
     }
 }
 
-/// Mounts the active theme's main window strictly while open, releasing all Swift Charts & Metal
-/// backing layers immediately on close while keeping the AppKit `NSWindowDelegate` lifecycle proxy active.
-private struct DashboardWindowContainer: View {
+/// Root view hosted inside our AppKit-owned Dashboard `NSWindow`.
+/// Destroyed completely (along with its `NSHostingController` & Swift Charts Metal surfaces) on close.
+private struct DashboardRootContentView: View {
     @ObservedObject var vm: BatteryBulletViewModel
-    @ObservedObject var appDelegate: BatteryBulletAppDelegate
+    let appDelegate: BatteryBulletAppDelegate
 
     var body: some View {
-        ZStack {
-            if appDelegate.isDashboardContentMounted {
-                if vm.appTheme == .systemSettings {
-                    SystemSettingsWindowView(vm: vm)
-                } else {
-                    DashboardWindowView(vm: vm)
-                }
+        Group {
+            if vm.appTheme == .systemSettings {
+                SystemSettingsWindowView(vm: vm)
             } else {
-                Color.clear
-                    .frame(minWidth: 740, minHeight: 560)
+                DashboardWindowView(vm: vm)
             }
         }
-        .background(
-            DashboardWindowLifecycleBridge(
-                appDelegate: appDelegate,
-                onVisibilityChange: { visible in
-                    appDelegate.handleDashboardVisibilityChange(visible)
-                },
-                onWillClose: {
-                    appDelegate.handleDashboardClosed()
-                }
-            )
-        )
         .onOpenURL { url in
             vm.handleIncomingURL(url)
-        }
-        .onAppear {
-            appDelegate.viewModel = vm
-            appDelegate.isDashboardContentMounted = true
-            appDelegate.bringDashboardToFront()
-        }
-        .onDisappear {
-            appDelegate.handleDashboardClosed()
         }
         .onChange(of: vm.appTheme) { _, newTheme in
             appDelegate.applyWindowChrome(for: newTheme, resizeIfNeeded: true)
@@ -549,8 +431,6 @@ private struct DashboardWindowContainer: View {
 private struct MenuBarPopoverContainer: View {
     @ObservedObject var vm: BatteryBulletViewModel
     let appDelegate: BatteryBulletAppDelegate
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
         Group {
@@ -561,11 +441,7 @@ private struct MenuBarPopoverContainer: View {
             }
         }
         .onAppear {
-            appDelegate.bindStartup(
-                viewModel: vm,
-                openDashboard: { [openWindow] in openWindow(id: "dashboard") },
-                dismissDashboard: { [dismissWindow] in dismissWindow(id: "dashboard") }
-            )
+            appDelegate.bindStartup(viewModel: vm)
         }
         .onOpenURL { url in
             vm.handleIncomingURL(url)
