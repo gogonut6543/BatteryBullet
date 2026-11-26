@@ -262,18 +262,22 @@ public struct InstrumentCard<Content: View>: View {
     public var padding: CGFloat
     public var showDotGrid: Bool
     public var accentBorder: Color?
-    @ViewBuilder public var content: () -> Content
+    /// Built when the card is created, not later in the card's own body. Whatever the content
+    /// reads from the model is then read by the view that creates the card, so that view (a
+    /// `PaneScope` in the dashboard) decides when the card follows the model. Built in the card's
+    /// body, the content would go on following the model while its pane is hidden.
+    public var content: Content
 
     public init(
         padding: CGFloat = 14,
         showDotGrid: Bool = false,
         accentBorder: Color? = nil,
-        @ViewBuilder content: @escaping () -> Content
+        @ViewBuilder content: () -> Content
     ) {
         self.padding = padding
         self.showDotGrid = showDotGrid
         self.accentBorder = accentBorder
-        self.content = content
+        self.content = content()
     }
 
     public var body: some View {
@@ -286,7 +290,7 @@ public struct InstrumentCard<Content: View>: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            content()
+            content
                 .padding(padding)
         }
         .overlay(
@@ -396,20 +400,21 @@ public struct CardHeaderRow<Trailing: View>: View {
     public var subtitle: String?
     public var icon: String?
     public var iconColor: Color
-    @ViewBuilder public var trailing: () -> Trailing
+    /// Built when the row is created, for the same reason as `InstrumentCard.content`.
+    public var trailing: Trailing
 
     public init(
         title: String,
         subtitle: String? = nil,
         icon: String? = nil,
         iconColor: Color = BBColors.signalOrange,
-        @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }
+        @ViewBuilder trailing: () -> Trailing = { EmptyView() }
     ) {
         self.title = title
         self.subtitle = subtitle
         self.icon = icon
         self.iconColor = iconColor
-        self.trailing = trailing
+        self.trailing = trailing()
     }
 
     public var body: some View {
@@ -434,7 +439,7 @@ public struct CardHeaderRow<Trailing: View>: View {
                 }
             }
             Spacer(minLength: 8)
-            trailing()
+            trailing
         }
     }
 }

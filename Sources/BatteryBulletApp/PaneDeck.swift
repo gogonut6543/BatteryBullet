@@ -370,7 +370,9 @@ final class PaneVisibility {
 /// Read the model directly inside `content`. A closure that SwiftUI calls later (the content of a
 /// `GeometryReader`, `ForEach` or `DisclosureGroup`) should use values read beforehand. If it
 /// reads the model itself it still shows the right thing, but a paused part would then go on
-/// following the model through that closure.
+/// following the model through that closure. The same goes for a container view that keeps its
+/// content as a closure and calls it in its own body: have it build the content when it is
+/// created instead, as `InstrumentCard` does.
 struct PaneScope<Content: View>: View {
     enum Updates {
         /// Follow the model whether or not the pane is on screen.
