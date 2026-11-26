@@ -16,6 +16,10 @@ import SwiftUI
 /// The panes that have not been visited are built one at a time while the app is idle, shortly
 /// after the deck appears, so the first visit to a pane is fast as well.
 ///
+/// What a kept pane costs is memory, and most of that is the bitmaps its layers have drawn (about
+/// 20 MB for one Studio pane). A pane gives those back when it is hidden and draws them again when
+/// it is shown, which takes a few milliseconds. See `Slot.releaseDrawnContents`.
+///
 /// `content` is called once per pane, the first time that pane is needed. It must depend only on
 /// the pane and on reference types such as the view model: later changes to the closure do not
 /// reach a pane that already exists. SwiftUI environment values, transactions and animations set
@@ -59,6 +63,8 @@ final class PaneDeckView<Pane: Hashable>: NSView {
     private let warmUpGap: TimeInterval = 0.15
     /// How long a pane being built ahead of time stays unhidden, invisible, to be drawn.
     private let warmUpDrawTime: TimeInterval = 0.05
+    /// How long after a pane is shown its redrawn layers are checked.
+    private let redrawCheckDelay: TimeInterval = 0.2
 
     func show(_ pane: Pane) {
         guard pane != shown else { return }
@@ -68,12 +74,44 @@ final class PaneDeckView<Pane: Hashable>: NSView {
             outgoing.visibility.setOnScreen(false)
         }
         incoming.fill()
+        let redrawn = incoming.redrawReleasedContents()
         incoming.host.alphaValue = 1
         incoming.host.isHidden = false
         layOutPanes()
         incoming.visibility.setOnScreen(true)
         shown = pane
+        confirmRedraw(of: redrawn, in: pane, slot: incoming)
         scheduleWarmUp(after: warmUpDelay)
+    }
+
+    /// Checks that the layers of a pane that was just shown have all drawn themselves again.
+    ///
+    /// Releasing a hidden pane's drawn contents relies on a layer drawing itself again when asked,
+    /// which the layers SwiftUI and AppKit use do. This is the safety net for a system where one
+    /// does not: the pane is built again from scratch, so it cannot stay on screen with a blank
+    /// patch, and that kind of layer is left alone from then on.
+    private func confirmRedraw(of layers: [CALayer], in pane: Pane, slot: Slot) {
+        guard !layers.isEmpty else { return }
+        let parkCount = slot.parkCount
+        // Layers draw when the run-loop turn ends, so look after that, not straight away.
+        DispatchQueue.main.asyncAfter(deadline: .now() + redrawCheckDelay) { [weak self] in
+            // A pane hidden again in the meantime has released its contents once more.
+            guard let self, self.shown == pane, self.slots[pane] === slot, slot.parkCount == parkCount else { return }
+            let blank = layers.filter { DrawnLayerContents.isMissing(from: $0, in: slot.host.layer) }
+            guard !blank.isEmpty else { return }
+            DrawnLayerContents.keep(blank)
+            self.rebuild(pane)
+        }
+    }
+
+    /// Throws a pane's hosting view away and, if the pane is the one on screen, builds it again.
+    private func rebuild(_ pane: Pane) {
+        guard let slot = slots.removeValue(forKey: pane) else { return }
+        slot.host.removeFromSuperview()
+        if shown == pane {
+            shown = nil
+            show(pane)
+        }
     }
 
     /// Lays the panes out now instead of at the end of the run-loop turn.
@@ -128,8 +166,12 @@ final class PaneDeckView<Pane: Hashable>: NSView {
     final class Slot {
         let host: NSHostingView<AnyView>
         let visibility: PaneVisibility
+        /// How many times the pane has been hidden.
+        private(set) var parkCount = 0
         private let followDeck: [NSLayoutConstraint]
         private let keepSize: [NSLayoutConstraint]
+        /// The layers whose drawn contents were released when the pane was last hidden.
+        private var released: [WeakLayer] = []
 
         @MainActor
         init(host: NSHostingView<AnyView>, visibility: PaneVisibility, in deck: NSView) {
@@ -164,11 +206,45 @@ final class PaneDeckView<Pane: Hashable>: NSView {
         @MainActor
         func park() {
             host.isHidden = true
+            parkCount += 1
             keepSize[0].constant = host.frame.width
             keepSize[1].constant = host.frame.height
             NSLayoutConstraint.deactivate(followDeck)
             NSLayoutConstraint.activate(keepSize)
+            releaseDrawnContents()
         }
+
+        /// Frees the bitmaps the hidden pane's layers have drawn into.
+        ///
+        /// Only contents a layer drew itself are released, because the layer can draw those again.
+        /// Contents that were handed to a layer ready-made (an image, say) are left in place.
+        @MainActor
+        private func releaseDrawnContents() {
+            guard let root = host.layer else { return }
+            var pending = [root]
+            while let layer = pending.popLast() {
+                if let contents = layer.contents, DrawnLayerContents.canRelease(contents, of: layer) {
+                    layer.contents = nil
+                    released.append(WeakLayer(layer: layer))
+                }
+                pending.append(contentsOf: layer.sublayers ?? [])
+            }
+        }
+
+        /// Asks the layers emptied by `releaseDrawnContents` to draw again, and returns them.
+        @MainActor
+        func redrawReleasedContents() -> [CALayer] {
+            let layers = released.compactMap(\.layer)
+            released.removeAll()
+            for layer in layers {
+                layer.setNeedsDisplay()
+            }
+            return layers
+        }
+    }
+
+    private struct WeakLayer {
+        weak var layer: CALayer?
     }
 
     // MARK: Building unvisited panes ahead of time
@@ -213,6 +289,44 @@ final class PaneDeckView<Pane: Hashable>: NSView {
             }
             slot.host.alphaValue = 1
             self.scheduleWarmUp(after: self.warmUpGap)
+        }
+    }
+}
+
+/// Which layer contents a hidden pane may give back.
+@MainActor
+private enum DrawnLayerContents {
+    /// The kind of object a layer holds after drawing itself: Core Animation's backing store.
+    private static var backingStoreType: CFTypeID?
+    /// Layer classes that were once found not to draw again when asked. Never released again.
+    private static var keptClasses: Set<ObjectIdentifier> = []
+
+    static func canRelease(_ contents: Any, of layer: CALayer) -> Bool {
+        guard !keptClasses.contains(ObjectIdentifier(type(of: layer))) else { return false }
+        let type = CFGetTypeID(contents as CFTypeRef)
+        if let backingStoreType {
+            return type == backingStoreType
+        }
+        guard (CFCopyTypeIDDescription(type) as String?) == "CABackingStore" else { return false }
+        backingStoreType = type
+        return true
+    }
+
+    /// Whether a layer that was asked to draw again is in the pane, has an area, and is still empty.
+    static func isMissing(from layer: CALayer, in root: CALayer?) -> Bool {
+        guard layer.contents == nil, !layer.bounds.isEmpty else { return false }
+        var current: CALayer? = layer
+        while let ancestor = current {
+            if ancestor.isHidden { return false }
+            if ancestor === root { return true }
+            current = ancestor.superlayer
+        }
+        return false
+    }
+
+    static func keep(_ layers: [CALayer]) {
+        for layer in layers {
+            keptClasses.insert(ObjectIdentifier(type(of: layer)))
         }
     }
 }
