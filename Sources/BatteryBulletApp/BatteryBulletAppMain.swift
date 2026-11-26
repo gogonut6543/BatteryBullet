@@ -9,6 +9,9 @@ import BatteryBulletCore
 struct AppLaunchOptions {
     var openDashboardOnLaunch: Bool = false
     var closeDashboardAfterSeconds: Double? = nil
+    /// Diagnostics: with `--close-dashboard-after`, reopen and close the Dashboard this many times
+    /// in one process, so memory can be compared after the 1st and the Nth cycle (leak check).
+    var dashboardCycles: Int = 1
     var initialTab: DashboardTab? = nil
     var initialTheme: AppTheme? = nil
     var demoMode: Bool = false
@@ -28,6 +31,11 @@ struct AppLaunchOptions {
             case "--close-dashboard-after":
                 if i + 1 < args.count, let secs = Double(args[i + 1]), secs > 0 {
                     opts.closeDashboardAfterSeconds = secs
+                    i += 1
+                }
+            case "--dashboard-cycles":
+                if i + 1 < args.count, let count = Int(args[i + 1]), count > 0 {
+                    opts.dashboardCycles = min(count, 200)
                     i += 1
                 }
             case "--tab":
@@ -116,7 +124,7 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var didFinishLaunching: Bool = false
     private var didRegisterStartupServices: Bool = false
     private var didOpenLaunchDashboard: Bool = false
-    private var didScheduleAutoClose: Bool = false
+    private var remainingDashboardCycles: Int = max(0, AppLaunchOptions.current.dashboardCycles - 1)
     private var isClosingDashboard: Bool = false
 
     func bindStartup(viewModel: BatteryBulletViewModel) {
@@ -211,10 +219,16 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     private func scheduleAutoCloseIfRequested() {
-        guard !didScheduleAutoClose, let delay = AppLaunchOptions.current.closeDashboardAfterSeconds else { return }
-        didScheduleAutoClose = true
+        guard let delay = AppLaunchOptions.current.closeDashboardAfterSeconds else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.closeDashboardWindow()
+            guard let self else { return }
+            self.closeDashboardWindow()
+            guard self.remainingDashboardCycles > 0 else { return }
+            self.remainingDashboardCycles -= 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                self?.openAndFocusDashboard()
+                self?.scheduleAutoCloseIfRequested()
+            }
         }
     }
 

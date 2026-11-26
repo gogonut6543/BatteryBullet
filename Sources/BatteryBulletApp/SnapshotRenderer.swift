@@ -101,7 +101,19 @@ public enum SnapshotRenderer {
             to: outputDir.appendingPathComponent("system-settings-power-dark.png")
         )
 
-        return 5
+        // 6. System Settings — Battery Health Pane (Dark)
+        vm.selectedTab = .longevity
+        try renderNativeView(
+            SystemSettingsWindowView(vm: vm, isSnapshot: true)
+                .environment(\.colorScheme, .dark),
+            fixedWidth: 780,
+            fixedHeight: 1055,
+            appearance: .darkAqua,
+            isPopover: false,
+            to: outputDir.appendingPathComponent("system-settings-health-dark.png")
+        )
+
+        return 6
     }
 
     // MARK: - Studio Instrument Theme Snapshots
