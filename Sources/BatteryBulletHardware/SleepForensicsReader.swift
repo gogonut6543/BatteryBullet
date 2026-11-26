@@ -4,13 +4,48 @@ import BatteryBulletCore
 /// Parses `pmset -g log` (sleep / dark-wake / wake history) and `pmset -g assertions`
 /// into a privacy-sanitized `SleepForensicsReport` (Overnight Vampire-Drain Detective).
 public final class SleepForensicsReader: @unchecked Sendable {
+    /// When the Mac last went to sleep and last woke, as reported by the kernel.
+    /// The power log only gains sleep/wake entries across a sleep cycle, so two equal stamps
+    /// mean a previously read log is still complete.
+    public struct PowerCycleStamp: Equatable, Sendable {
+        public let sleepMicros: Int64
+        public let wakeMicros: Int64
+
+        public init(sleepMicros: Int64, wakeMicros: Int64) {
+            self.sleepMicros = sleepMicros
+            self.wakeMicros = wakeMicros
+        }
+    }
+
     private let lock = NSLock()
     private let cacheTTL: TimeInterval
+    private let maxLogAge: TimeInterval
+    private let readSleepLog: @Sendable () -> String?
+    private let readAssertions: @Sendable () -> String?
+    private let readPowerCycleStamp: @Sendable () -> PowerCycleStamp?
+
     private var cachedReport: SleepForensicsReport?
     private var lastFetch: Date?
 
-    public init(cacheTTL: TimeInterval = 180.0) {
+    // `pmset -g log` prints weeks of history: about 15 MB and over 2 s of CPU in the pmset
+    // process per run. Its sleep/wake lines cannot change while the Mac stays awake, so the
+    // filtered lines are kept and only re-read after a sleep cycle (or `maxLogAge` as a backstop).
+    private var cachedLogText: String?
+    private var cachedLogStamp: PowerCycleStamp?
+    private var cachedLogReadAt: Date?
+
+    public init(
+        cacheTTL: TimeInterval = 180.0,
+        maxLogAge: TimeInterval = 3600.0,
+        readSleepLog: (@Sendable () -> String?)? = nil,
+        readAssertions: (@Sendable () -> String?)? = nil,
+        readPowerCycleStamp: (@Sendable () -> PowerCycleStamp?)? = nil
+    ) {
         self.cacheTTL = cacheTTL
+        self.maxLogAge = maxLogAge
+        self.readSleepLog = readSleepLog ?? { Self.streamFilteredSleepLog(maxMatchingLines: 2000) }
+        self.readAssertions = readAssertions ?? { Self.runPmset(["-g", "assertions"]) }
+        self.readPowerCycleStamp = readPowerCycleStamp ?? { Self.currentPowerCycleStamp() }
     }
 
     public func readSleepForensics(forceRefresh: Bool = false) -> SleepForensicsReport {
@@ -23,9 +58,38 @@ public final class SleepForensicsReader: @unchecked Sendable {
 
         return autoreleasepool {
             let now = Date()
-            let logText = Self.streamFilteredSleepLog(maxMatchingLines: 2000) ?? ""
-            let assertionsText = Self.runPmset(["-g", "assertions"]) ?? ""
 
+            // Read the stamp BEFORE the log, so a sleep that happens mid-read forces a re-read next time.
+            let stamp = readPowerCycleStamp()
+            lock.lock()
+            var reusableLog: String? = nil
+            if !forceRefresh,
+               let text = cachedLogText,
+               let cachedStamp = cachedLogStamp,
+               let readAt = cachedLogReadAt,
+               let stamp, stamp == cachedStamp,
+               now.timeIntervalSince(readAt) < maxLogAge {
+                reusableLog = text
+            }
+            lock.unlock()
+
+            let logText: String
+            if let reusableLog {
+                logText = reusableLog
+            } else if let fresh = readSleepLog() {
+                logText = fresh
+                lock.lock()
+                cachedLogText = fresh
+                cachedLogStamp = stamp
+                cachedLogReadAt = now
+                lock.unlock()
+            } else {
+                logText = ""
+            }
+            let assertionsText = readAssertions() ?? ""
+
+            // The 24h/48h windows slide with `now`, so the rollups are recomputed on every refresh
+            // even when the log text itself is reused.
             let parsedLog = Self.parseSleepLog(logText, now: now, windowHours: 48.0)
             let assertions = Self.parseAssertions(assertionsText)
 
@@ -401,6 +465,19 @@ public final class SleepForensicsReader: @unchecked Sendable {
             ring.removeFirst(ring.count - maxMatchingLines)
         }
         return ring.joined(separator: "\n")
+    }
+
+    /// Reads `kern.sleeptime` / `kern.waketime`. Returns nil if either sysctl is unavailable,
+    /// in which case the caller never reuses a cached log.
+    static func currentPowerCycleStamp() -> PowerCycleStamp? {
+        func micros(_ name: String) -> Int64? {
+            var tv = timeval()
+            var size = MemoryLayout<timeval>.stride
+            guard sysctlbyname(name, &tv, &size, nil, 0) == 0 else { return nil }
+            return Int64(tv.tv_sec) * 1_000_000 + Int64(tv.tv_usec)
+        }
+        guard let sleep = micros("kern.sleeptime"), let wake = micros("kern.waketime") else { return nil }
+        return PowerCycleStamp(sleepMicros: sleep, wakeMicros: wake)
     }
 
     private static func runPmset(_ args: [String]) -> String? {

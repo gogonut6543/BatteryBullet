@@ -186,6 +186,48 @@ func runHardwareTests() -> BBTestSuiteResult {
     r.expect(parsedAssertions.count == 2, "Expected 2 sleep-blocking assertions (excluding UserIsActive), got \(parsedAssertions.count)")
     r.expect(!parsedAssertions.contains { $0.assertionName.contains("/Users/") }, "Assertion names must never contain /Users/ paths")
 
+    // 2c-ii. The expensive `pmset -g log` read happens once per sleep cycle, not once per refresh.
+    final class SleepReaderProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var logReadCount = 0
+        private var stamp: SleepForensicsReader.PowerCycleStamp? = .init(sleepMicros: 100, wakeMicros: 200)
+        var logReads: Int { lock.lock(); defer { lock.unlock() }; return logReadCount }
+        func countLogRead() { lock.lock(); logReadCount += 1; lock.unlock() }
+        func currentStamp() -> SleepForensicsReader.PowerCycleStamp? { lock.lock(); defer { lock.unlock() }; return stamp }
+        func setStamp(_ s: SleepForensicsReader.PowerCycleStamp?) { lock.lock(); stamp = s; lock.unlock() }
+    }
+    let sleepProbe = SleepReaderProbe()
+    let gatedReader = SleepForensicsReader(
+        cacheTTL: 0.0,
+        maxLogAge: 3600.0,
+        readSleepLog: { sleepProbe.countLogRead(); return syntheticLog },
+        readAssertions: { syntheticAssertions },
+        readPowerCycleStamp: { sleepProbe.currentStamp() }
+    )
+    let gatedFirst = gatedReader.readSleepForensics()
+    _ = gatedReader.readSleepForensics()
+    _ = gatedReader.readSleepForensics()
+    r.expect(sleepProbe.logReads == 1, "Sleep log must be read once while the Mac stays awake, got \(sleepProbe.logReads) reads")
+    r.expect(gatedFirst.activeAssertions.count == 2, "Assertions must still refresh on every call, got \(gatedFirst.activeAssertions.count)")
+    sleepProbe.setStamp(.init(sleepMicros: 300, wakeMicros: 400))
+    _ = gatedReader.readSleepForensics()
+    r.expect(sleepProbe.logReads == 2, "A sleep/wake cycle must trigger a fresh sleep log read, got \(sleepProbe.logReads) reads")
+    _ = gatedReader.readSleepForensics(forceRefresh: true)
+    r.expect(sleepProbe.logReads == 3, "forceRefresh must always re-read the sleep log, got \(sleepProbe.logReads) reads")
+    sleepProbe.setStamp(nil)
+    _ = gatedReader.readSleepForensics()
+    r.expect(sleepProbe.logReads == 4, "Without a kernel sleep/wake stamp the log must never be reused, got \(sleepProbe.logReads) reads")
+    let agingReader = SleepForensicsReader(
+        cacheTTL: 0.0,
+        maxLogAge: 0.0,
+        readSleepLog: { sleepProbe.countLogRead(); return syntheticLog },
+        readAssertions: { syntheticAssertions },
+        readPowerCycleStamp: { .init(sleepMicros: 1, wakeMicros: 2) }
+    )
+    _ = agingReader.readSleepForensics()
+    _ = agingReader.readSleepForensics()
+    r.expect(sleepProbe.logReads == 6, "A log older than maxLogAge must be re-read even without a sleep cycle, got \(sleepProbe.logReads) reads")
+
     // 2d. SMCFanController safety clamping & float32 encoding (100% read-only)
     r.expect(SMCFanController.clampTargetRPM(500, minRPM: 2317, maxRPM: 6550) == 2317, "Fan clamp must enforce minRPM floor")
     r.expect(SMCFanController.clampTargetRPM(9999, minRPM: 2317, maxRPM: 6550) == 6550, "Fan clamp must enforce maxRPM ceiling")
