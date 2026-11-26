@@ -21,12 +21,31 @@ public struct NativeLimitState: Sendable, Equatable {
     public var effectiveLimit: Int { enabled ? limit : 100 }
 }
 
+/// What happened to a limit that was requested without waiting for macOS to act on it.
+public enum NativeLimitRequestOutcome: Sendable, Equatable {
+    /// macOS shows the limit in force (or has accepted it while no charger is connected).
+    case confirmed(String)
+    /// The limit was written, but macOS does not show it yet. Ask again later.
+    case pending(String)
+}
+
 /// Anything that can hold the battery at a target percentage on its own.
 public protocol NativeLimiting: Sendable {
     var isSupported: Bool { get }
     func currentState() -> NativeLimitState?
-    /// Asks the limiter to hold `target` percent (100 = no limit). Succeeds only once macOS confirms it.
+    /// Asks the limiter to hold `target` percent (100 = no limit). Succeeds only once macOS confirms it,
+    /// which can block for several seconds.
     func apply(target: Int) -> Result<String, HardwareError>
+    /// Writes `target` and returns at once. A `.pending` result means the write went through but
+    /// macOS has not applied it yet; call again later to find out.
+    func request(target: Int) -> Result<NativeLimitRequestOutcome, HardwareError>
+}
+
+public extension NativeLimiting {
+    /// Limiters that confirm immediately can rely on `apply`.
+    func request(target: Int) -> Result<NativeLimitRequestOutcome, HardwareError> {
+        apply(target: target).map { .confirmed($0) }
+    }
 }
 
 /// Drives macOS's own charge limiter (System Settings > Battery > Charge Limit).
@@ -123,6 +142,24 @@ public final class NativeChargeLimit: NativeLimiting, @unchecked Sendable {
     }
 
     public func apply(target: Int) -> Result<String, HardwareError> {
+        switch submit(target: target, confirmAttempts: Self.confirmAttempts) {
+        case .success(.confirmed(let detail)):
+            return .success(detail)
+        case .success(.pending(let detail)):
+            return .failure(.writeFailed(detail))
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
+
+    /// macOS applies an exact target on its own schedule, often ten seconds or more after it is
+    /// written, and the only call that forces an immediate update resets the limit to 80%. So this
+    /// writes the target, looks once, and reports `.pending` instead of waiting.
+    public func request(target: Int) -> Result<NativeLimitRequestOutcome, HardwareError> {
+        submit(target: target, confirmAttempts: 1)
+    }
+
+    private func submit(target: Int, confirmAttempts: Int) -> Result<NativeLimitRequestOutcome, HardwareError> {
         guard isSupported else {
             return .failure(.unsupportedOnThisHardware("macOS charge limit service is unavailable"))
         }
@@ -147,11 +184,11 @@ public final class NativeChargeLimit: NativeLimiting, @unchecked Sendable {
         // macOS is visibly enforcing them, because they cannot be read back any other way.
         let before = check()
         if before == .enforced || (before == .accepted && usesSlider) {
-            return .success("macOS limit already \(Self.describe(effective))\(roundedNote)")
+            return .success(.confirmed("macOS limit already \(Self.describe(effective))\(roundedNote)"))
         }
 
         var errorBuffer = [CChar](repeating: 0, count: 256)
-        func failure(_ fallback: String) -> Result<String, HardwareError> {
+        func failure(_ fallback: String) -> Result<NativeLimitRequestOutcome, HardwareError> {
             let detail = String(cString: errorBuffer)
             return .failure(.writeFailed(detail.isEmpty ? fallback : detail))
         }
@@ -175,23 +212,24 @@ public final class NativeChargeLimit: NativeLimiting, @unchecked Sendable {
         }
 
         // Only report success once macOS itself shows the new limit.
-        for attempt in 0..<Self.confirmAttempts {
+        let attempts = max(1, confirmAttempts)
+        for attempt in 0..<attempts {
             switch check() {
             case .enforced:
-                return .success("macOS limit set to \(Self.describe(effective))\(roundedNote)")
+                return .success(.confirmed("macOS limit set to \(Self.describe(effective))\(roundedNote)"))
             case .accepted:
                 let pending = effective < 100 ? "; it takes effect when a charger is connected" : ""
-                return .success("macOS limit set to \(Self.describe(effective))\(pending)\(roundedNote)")
+                return .success(.confirmed("macOS limit set to \(Self.describe(effective))\(pending)\(roundedNote)"))
             case .mismatch:
                 break
             }
-            if attempt < Self.confirmAttempts - 1 {
+            if attempt < attempts - 1 {
                 Thread.sleep(forTimeInterval: Self.confirmInterval)
             }
         }
         let enforced = registeredTargets().map { $0.isEmpty ? "none" : $0.map { "\($0)%" }.joined(separator: ", ") } ?? "unknown"
         let slider = currentState().map { "\($0.effectiveLimit)%" } ?? "unknown"
-        return .failure(.writeFailed(
+        return .success(.pending(
             "macOS did not confirm the \(effective)% limit (enforcing: \(enforced); slider: \(slider))"))
     }
 

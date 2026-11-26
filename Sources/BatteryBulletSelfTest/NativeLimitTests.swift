@@ -61,6 +61,22 @@ func runNativeLimitTests() -> BBTestSuiteResult {
     r.expect(NativeChargeLimit.resolve(target: 140, available: slider, exact: true) == 100, "above 100 clamps to 100")
     r.expect(NativeChargeLimit.resolve(target: 60, available: [], exact: false) == 80, "empty offer list falls back to the known slider")
 
+    // MARK: - 1b. Requesting a limit without waiting for macOS
+
+    let quickLimiter = FakeLimiter()
+    if case .success(.confirmed(let detail)) = quickLimiter.request(target: 85) {
+        r.expect(quickLimiter.limit == 85 && detail.contains("85%"), "request() on a limiter that confirms at once reports confirmed (got: \(detail))")
+    } else {
+        r.expect(false, "request() on a limiter that confirms at once should report confirmed")
+    }
+    quickLimiter.failNext = true
+    if case .failure = quickLimiter.request(target: 90) {
+        r.expect(quickLimiter.limit == 85, "a refused request() must leave the previous limit in place")
+    } else {
+        r.expect(false, "request() must pass a refusal through as a failure")
+    }
+    r.expect(NativeLimitRequestOutcome.pending("x") != NativeLimitRequestOutcome.confirmed("x"), "pending and confirmed outcomes are distinct")
+
     // MARK: - 2. Reading what macOS registered (`pmset -g battlimit`)
 
     let liveSample = """

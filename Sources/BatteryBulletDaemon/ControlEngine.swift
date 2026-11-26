@@ -46,6 +46,12 @@ final class DaemonController: @unchecked Sendable {
     private var lastAppliedLED: MagSafeLEDMode?
     /// Last target handed to macOS's own limiter (only used with the `.nativeLimit` backend).
     private var lastAppliedNativeTarget: Int?
+    /// A native target that has been written but that macOS does not show as enforced yet.
+    private var pendingNativeTarget: Int?
+    private var pendingNativeSince: Date?
+    /// macOS applies an exact target on its own schedule (commonly ten seconds or more), so an
+    /// unconfirmed target only counts as a problem after this long.
+    private static let nativeConfirmGraceSeconds: TimeInterval = 90
     private var lastAppliedFanRPM: Int?
     private var lastExternalConnected: Bool?
     private var lastIPCCommandAt: Date = .distantPast
@@ -790,13 +796,32 @@ final class DaemonController: @unchecked Sendable {
                 anyWriteSucceeded = true
                 return
             }
-            switch hardwareController.nativeLimit.apply(target: target) {
-            case .success(let detail):
+            // `request` never waits for macOS: this runs with the engine lock held, so waiting here
+            // would stall every IPC client (and the app's buttons) for seconds at a time.
+            switch hardwareController.nativeLimit.request(target: target) {
+            case .success(.confirmed(let detail)):
                 if lastAppliedNativeTarget != target {
                     DaemonLog.info(detail)
                 }
                 lastAppliedNativeTarget = target
+                pendingNativeTarget = nil
+                pendingNativeSince = nil
                 anyWriteSucceeded = true
+            case .success(.pending(let detail)):
+                // Written, but macOS has not applied it yet. Leave `lastAppliedNativeTarget` unset so
+                // the next tick looks again, and only report a problem after a generous wait.
+                if pendingNativeTarget != target {
+                    pendingNativeTarget = target
+                    pendingNativeSince = Date()
+                    DaemonLog.info("macOS limit \(target)% requested; waiting for macOS to apply it")
+                }
+                lastAppliedNativeTarget = nil
+                anyWriteSucceeded = true
+                if let since = pendingNativeSince,
+                   Date().timeIntervalSince(since) >= Self.nativeConfirmGraceSeconds,
+                   firstError == nil {
+                    firstError = detail
+                }
             case .failure(let err):
                 if firstError == nil { firstError = err.localizedDescription }
             }
