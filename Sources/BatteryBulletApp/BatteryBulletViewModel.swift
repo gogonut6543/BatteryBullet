@@ -659,6 +659,13 @@ public final class BatteryBulletViewModel: ObservableObject {
     @Published public var notificationPrefs: NotificationPreferences = .init()
 
     // UI Preferences & State
+    @Published public var appTheme: AppTheme = .systemSettings {
+        didSet {
+            if !suppressThemePersistence && oldValue != appTheme {
+                UserDefaults.standard.set(appTheme.rawValue, forKey: Self.appThemeKey)
+            }
+        }
+    }
     @Published public var selectedTab: DashboardTab = .power {
         didSet {
             syncSharedPollConfig()
@@ -694,6 +701,7 @@ public final class BatteryBulletViewModel: ObservableObject {
 
     private var isPollingStarted: Bool = false
     private var isSystemSleeping: Bool = false
+    private var suppressThemePersistence: Bool = false
 
     // Idle sparkline ring buffer (keeps max 30 pts without firing SwiftUI redraws while hidden)
     private var idleSeriesBuffer: [LiveTelemetryPoint] = []
@@ -702,11 +710,17 @@ public final class BatteryBulletViewModel: ObservableObject {
     nonisolated(unsafe) private var sleepObserver: NSObjectProtocol?
     nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
 
+    private static let appThemeKey = "BatteryBullet.appTheme"
     private static let autoSwitchKey = "BatteryBullet.v2.autoSwitchProfiles"
     private static let hudHotkeyKey = "BatteryBullet.v2.hudHotkeyEnabled"
     private static let notificationPrefsKey = "BatteryBullet.v2.notificationPrefs"
 
-    public init(demoMode: Bool = false, initialTab: DashboardTab = .power, startPolling: Bool = true) {
+    public init(
+        demoMode: Bool = false,
+        initialTab: DashboardTab = .power,
+        startPolling: Bool = true,
+        initialTheme: AppTheme? = nil
+    ) {
         self.isDemoMode = demoMode
         self.selectedTab = initialTab
         self.worker = TelemetryPollWorker(
@@ -724,8 +738,19 @@ public final class BatteryBulletViewModel: ObservableObject {
             BatteryBulletIPCClient.localFallback = { LocalNativeControl.shared.handle($0) }
         }
 
-        // Restore saved UI preferences
+        // Restore saved UI preferences (CLI `initialTheme` overrides without overwriting UserDefaults)
         let defaults = UserDefaults.standard
+        self.suppressThemePersistence = true
+        if let explicitTheme = initialTheme {
+            self.appTheme = explicitTheme
+        } else if let savedTheme = defaults.string(forKey: Self.appThemeKey),
+                  let parsedTheme = AppTheme(rawValue: savedTheme) {
+            self.appTheme = parsedTheme
+        } else {
+            self.appTheme = .systemSettings
+        }
+        self.suppressThemePersistence = false
+
         if let savedStyle = defaults.string(forKey: "BatteryBullet.menuBarStyle"),
            let parsed = MenuBarStyle(rawValue: savedStyle) {
             self.menuBarStyle = parsed
@@ -854,6 +879,13 @@ public final class BatteryBulletViewModel: ObservableObject {
         } else if isDashboardVisible {
             triggerTabScopedRefresh()
         }
+    }
+
+    public func setAppTheme(_ theme: AppTheme) {
+        if appTheme != theme {
+            appTheme = theme
+        }
+        UserDefaults.standard.set(theme.rawValue, forKey: Self.appThemeKey)
     }
 
     private func triggerTabScopedRefresh() {

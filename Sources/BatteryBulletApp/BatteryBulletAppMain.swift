@@ -8,7 +8,8 @@ import BatteryBulletCore
 struct AppLaunchOptions {
     var openDashboardOnLaunch: Bool = false
     var closeDashboardAfterSeconds: Double? = nil
-    var initialTab: DashboardTab = .power
+    var initialTab: DashboardTab? = nil
+    var initialTheme: AppTheme? = nil
     var demoMode: Bool = false
     var renderSnapshotsDir: String? = nil
 
@@ -33,6 +34,11 @@ struct AppLaunchOptions {
                     opts.initialTab = tab
                     i += 1
                 }
+            case "--theme":
+                if i + 1 < args.count, let theme = parseTheme(args[i + 1]) {
+                    opts.initialTheme = theme
+                    i += 1
+                }
             case "--render-snapshots":
                 if i + 1 < args.count {
                     opts.renderSnapshotsDir = args[i + 1]
@@ -42,6 +48,9 @@ struct AppLaunchOptions {
                 if arg.hasPrefix("--tab="),
                    let tab = DashboardTab.fromCLIArg(String(arg.dropFirst(6))) {
                     opts.initialTab = tab
+                } else if arg.hasPrefix("--theme="),
+                          let theme = parseTheme(String(arg.dropFirst(8))) {
+                    opts.initialTheme = theme
                 } else if arg.hasPrefix("--render-snapshots=") {
                     opts.renderSnapshotsDir = String(arg.dropFirst(19))
                 } else if arg.hasPrefix("--close-dashboard-after="),
@@ -53,6 +62,17 @@ struct AppLaunchOptions {
         }
         return opts
     }()
+
+    private static func parseTheme(_ raw: String) -> AppTheme? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "system", "systemsettings", "native", "apple":
+            return .systemSettings
+        case "studio", "studioinstrument", "instrument", "console":
+            return .studioInstrument
+        default:
+            return nil
+        }
+    }
 }
 
 // MARK: - Program Entry Point (Supports headless --render-snapshots & full SwiftUI App)
@@ -64,7 +84,11 @@ enum BatteryBulletEntry {
         let options = AppLaunchOptions.current
         if let snapshotDir = options.renderSnapshotsDir {
             do {
-                try SnapshotRenderer.renderAll(to: snapshotDir, forceDemoMode: options.demoMode)
+                try SnapshotRenderer.renderAll(
+                    to: snapshotDir,
+                    forceDemoMode: options.demoMode,
+                    themeFilter: options.initialTheme
+                )
                 exit(0)
             } catch {
                 fputs("Snapshot render failed: \(error.localizedDescription)\n", stderr)
@@ -171,8 +195,8 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, Observabl
     var openDashboardAction: (() -> Void)?
     var dismissDashboardAction: (() -> Void)?
 
-    /// Controls mounting of `DashboardWindowView` inside SwiftUI's `Window` scene so closing
-    /// the Dashboard tears down all Swift Charts / Metal backing layers immediately!
+    /// Controls mounting of the main window content inside SwiftUI's `Window` scene so closing
+    /// the window tears down all Swift Charts / Metal backing layers immediately!
     @Published var isDashboardContentMounted: Bool = AppLaunchOptions.current.openDashboardOnLaunch
 
     private var didFinishLaunching: Bool = false
@@ -183,9 +207,6 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, Observabl
     private var dashboardProxy: DashboardWindowDelegateProxy?
     private weak var observedDashboardWindow: NSWindow?
 
-    /// Called immediately at startup from `BatteryBulletSwiftUIApp` so `viewModel` and `openWindow`
-    /// are always available before/when `applicationDidFinishLaunching` fires — without waiting for
-    /// the user to click the Menu Bar icon.
     func bindStartup(
         viewModel: BatteryBulletViewModel,
         openDashboard: @escaping @MainActor () -> Void,
@@ -308,15 +329,59 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, Observabl
         window.delegate = proxy
         self.dashboardProxy = proxy
         self.observedDashboardWindow = window
+
+        if let theme = viewModel?.appTheme {
+            applyWindowChrome(to: window, for: theme, resizeIfNeeded: false)
+        }
+    }
+
+    func applyWindowChrome(for theme: AppTheme, resizeIfNeeded: Bool = true) {
+        for window in NSApp.windows where isDashboardWindow(window) {
+            applyWindowChrome(to: window, for: theme, resizeIfNeeded: resizeIfNeeded)
+        }
+    }
+
+    private func applyWindowChrome(to window: NSWindow, for theme: AppTheme, resizeIfNeeded: Bool) {
+        switch theme {
+        case .systemSettings:
+            window.titleVisibility = .visible
+            window.titlebarAppearsTransparent = false
+            window.isMovableByWindowBackground = false
+            window.toolbarStyle = .unified
+            if resizeIfNeeded {
+                let target = NSSize(width: 780, height: 620)
+                if window.frame.width > 920 {
+                    resizeWindow(window, to: target)
+                }
+            }
+        case .studioInstrument:
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.isMovableByWindowBackground = true
+            if resizeIfNeeded {
+                let target = NSSize(width: 1120, height: 780)
+                if window.frame.width < 940 {
+                    resizeWindow(window, to: target)
+                }
+            }
+        }
+    }
+
+    private func resizeWindow(_ window: NSWindow, to size: NSSize) {
+        var frame = window.frame
+        let dy = size.height - frame.size.height
+        frame.origin.y -= dy
+        frame.size = size
+        window.setFrame(frame, display: true, animate: true)
     }
 
     func bringDashboardToFront() {
         isDashboardContentMounted = true
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        let theme = viewModel?.appTheme ?? .systemSettings
         for window in NSApp.windows where isDashboardWindow(window) {
-            window.titlebarAppearsTransparent = true
-            window.isMovableByWindowBackground = true
+            applyWindowChrome(to: window, for: theme, resizeIfNeeded: false)
             window.makeKeyAndOrderFront(nil)
         }
         viewModel?.setDashboardVisible(true)
@@ -373,10 +438,16 @@ struct BatteryBulletSwiftUIApp: App {
 
     init() {
         let opts = AppLaunchOptions.current
+        let resolvedTheme: AppTheme = opts.initialTheme
+            ?? UserDefaults.standard.string(forKey: "BatteryBullet.appTheme").flatMap(AppTheme.init(rawValue:))
+            ?? .systemSettings
+        let defaultTab: DashboardTab = opts.initialTab ?? (resolvedTheme == .systemSettings ? .charge : .power)
+
         _vm = StateObject(wrappedValue: BatteryBulletViewModel(
             demoMode: opts.demoMode,
-            initialTab: opts.initialTab,
-            startPolling: true
+            initialTab: defaultTab,
+            startPolling: true,
+            initialTheme: opts.initialTheme
         ))
     }
 
@@ -415,17 +486,19 @@ struct BatteryBulletSwiftUIApp: App {
         }
         .menuBarExtraStyle(.window)
 
-        // 2. Resizable Native macOS Instrument Dashboard Window
+        // 2. Resizable Native macOS Window (Live switches between System Settings & Studio Instrument)
         Window("BatteryBullet", id: "dashboard") {
             DashboardWindowContainer(vm: vm, appDelegate: appDelegate)
         }
-        .defaultSize(width: 1120, height: 780)
-        .windowStyle(.hiddenTitleBar)
+        .defaultSize(
+            width: vm.appTheme == .systemSettings ? 780 : 1120,
+            height: vm.appTheme == .systemSettings ? 620 : 780
+        )
         .windowResizability(.contentMinSize)
     }
 }
 
-/// Mounts `DashboardWindowView` strictly while the Dashboard window is open, releasing all Swift Charts & Metal
+/// Mounts the active theme's main window strictly while open, releasing all Swift Charts & Metal
 /// backing layers immediately on close while keeping the AppKit `NSWindowDelegate` lifecycle proxy active.
 private struct DashboardWindowContainer: View {
     @ObservedObject var vm: BatteryBulletViewModel
@@ -434,10 +507,14 @@ private struct DashboardWindowContainer: View {
     var body: some View {
         ZStack {
             if appDelegate.isDashboardContentMounted {
-                DashboardWindowView(vm: vm)
+                if vm.appTheme == .systemSettings {
+                    SystemSettingsWindowView(vm: vm)
+                } else {
+                    DashboardWindowView(vm: vm)
+                }
             } else {
                 Color.clear
-                    .frame(minWidth: 940, minHeight: 640)
+                    .frame(minWidth: 740, minHeight: 560)
             }
         }
         .background(
@@ -462,10 +539,13 @@ private struct DashboardWindowContainer: View {
         .onDisappear {
             appDelegate.handleDashboardClosed()
         }
+        .onChange(of: vm.appTheme) { _, newTheme in
+            appDelegate.applyWindowChrome(for: newTheme, resizeIfNeeded: true)
+        }
     }
 }
 
-/// Helper container inside MenuBarExtra so `@Environment(\.openWindow)` can open the Dashboard window cleanly.
+/// Helper container inside MenuBarExtra switching live between Control Center & Studio Instrument popovers.
 private struct MenuBarPopoverContainer: View {
     @ObservedObject var vm: BatteryBulletViewModel
     let appDelegate: BatteryBulletAppDelegate
@@ -473,17 +553,23 @@ private struct MenuBarPopoverContainer: View {
     @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
-        MenuBarPopoverView(vm: vm, onOpenDashboard: openDashboard)
-            .onAppear {
-                appDelegate.bindStartup(
-                    viewModel: vm,
-                    openDashboard: { [openWindow] in openWindow(id: "dashboard") },
-                    dismissDashboard: { [dismissWindow] in dismissWindow(id: "dashboard") }
-                )
+        Group {
+            if vm.appTheme == .systemSettings {
+                SystemSettingsPopoverView(vm: vm, onOpenDashboard: openDashboard)
+            } else {
+                MenuBarPopoverView(vm: vm, onOpenDashboard: openDashboard)
             }
-            .onOpenURL { url in
-                vm.handleIncomingURL(url)
-            }
+        }
+        .onAppear {
+            appDelegate.bindStartup(
+                viewModel: vm,
+                openDashboard: { [openWindow] in openWindow(id: "dashboard") },
+                dismissDashboard: { [dismissWindow] in dismissWindow(id: "dashboard") }
+            )
+        }
+        .onOpenURL { url in
+            vm.handleIncomingURL(url)
+        }
     }
 
     private func openDashboard() {

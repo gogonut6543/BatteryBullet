@@ -28,10 +28,13 @@ public struct SystemDaemonTabView: View {
                 // 3. Conflict Detector Panel
                 conflictDetectorCard
 
-                // 4. Menu Bar Visual Style Picker
+                // 4. Interface Theme Switcher (System Settings <-> Studio Instrument)
+                interfaceThemePickerCard
+
+                // 5. Menu Bar Visual Style Picker
                 menuBarStylePickerCard
 
-                // 5. CLI & Apple Shortcuts / Raycast Hub
+                // 6. CLI & Apple Shortcuts / Raycast Hub
                 cliAndShortcutsHubCard
             }
             .padding(16)
@@ -377,7 +380,69 @@ public struct SystemDaemonTabView: View {
         }
     }
 
-    // MARK: - 4. Menu Bar Visual Style Picker
+    // MARK: - 4. Interface Theme Switcher
+
+    private var interfaceThemePickerCard: some View {
+        InstrumentCard(padding: 15) {
+            VStack(alignment: .leading, spacing: 11) {
+                CardHeaderRow(
+                    title: "APPEARANCE & INTERFACE THEME",
+                    subtitle: "Switch live between native macOS System Settings and Studio Instrument",
+                    icon: "paintbrush.pointed.fill",
+                    iconColor: BBColors.signalOrange
+                )
+
+                HStack(spacing: 10) {
+                    ForEach(AppTheme.allCases) { theme in
+                        let selected = vm.appTheme == theme
+                        Button {
+                            vm.setAppTheme(theme)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: theme == .systemSettings ? "macwindow.badge.plus" : "dial.high.fill")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(selected ? BBColors.signalOrange : BBColors.textSecondary)
+                                    .frame(width: 28, height: 28)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill((selected ? BBColors.signalOrange : BBColors.textTertiary).opacity(0.14))
+                                    )
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(theme.displayName)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(BBColors.textPrimary)
+                                    Text(theme.subtitle)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(BBColors.textSecondary)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 4)
+
+                                if selected {
+                                    InstrumentPill("ACTIVE", color: BBColors.signalOrange, showDot: false)
+                                }
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(selected ? BBColors.signalOrange.opacity(0.10) : BBColors.recessedWell)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(selected ? BBColors.signalOrange : BBColors.hairline, lineWidth: selected ? 1.25 : 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 5. Menu Bar Visual Style Picker
 
     private var menuBarStylePickerCard: some View {
         InstrumentCard(padding: 15) {

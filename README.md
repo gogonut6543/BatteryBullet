@@ -12,7 +12,7 @@
 [![Swift Native](https://img.shields.io/badge/Swift%205.10-100%25%20Native-F05138?style=flat-square&logo=swift&logoColor=white)](#architecture-overview)
 [![License: MIT](https://img.shields.io/badge/License-MIT-0EA5E9?style=flat-square)](LICENSE)
 
-*Built 100% natively in Swift, SwiftUI, AppKit, IOKit, IOReport, and AppleSMC — zero Electron bloat, zero subscription paywalls, and full hardware visibility from USB-C PD voltage rails down to individual cell balance (`ΔmV`) and silicon power rails (`CPU / GPU / ANE / DRAM`).*
+*Built 100% natively in Swift, SwiftUI, AppKit, IOKit, IOReport, and AppleSMC — zero Electron bloat (~18 MB RAM / ~0.3% CPU in menu bar, 0.0% idle when closed), two live-switchable themes (**System Settings** & **Studio Instrument**), and full hardware visibility from USB-C PD voltage rails down to individual cell balance (`ΔmV`) and silicon power rails (`CPU / GPU / ANE / DRAM`).*
 
 [Download v2.0.0](https://github.com/gogonut6543/BatteryBullet/releases/latest) · [Screenshots](#screenshots) · [vs. AlDente Pro](#batterybullet-v20-vs-aldente) · [CLI Reference](#bb-cli-reference) · [SMC Key Matrix](#apple-silicon-m1m5-smc--native-limit-matrix)
 
@@ -22,36 +22,68 @@
 
 ## Screenshots
 
+BatteryBullet includes **two live-switchable interface themes** (switch anytime in **Settings -> General -> Appearance**, or launch with `--theme system` / `--theme studio`):
+
+- **System Settings (Default)** — Calm, authentic native macOS Control Center popover and grouped `NavigationSplitView` Settings window with progressive disclosure.
+- **Studio Instrument** — High-density hardware telemetry console with live power flow schematics, oscilloscope charts, and rail instrumentation.
+
+### 1. System Settings Theme *(Default — Native macOS)*
+
 <div align="center">
   <table>
     <tr>
       <td align="center" width="50%">
-        <img src="docs/screenshots/popover-dark.png" alt="BatteryBullet Popover (Dark Mode)" width="390" /><br />
-        <sub><b>Tactile Menu Bar Popover — Dark Mode</b><br />Live wall bypass schematic, 5% detent slider, quick actions, and connected devices</sub>
+        <img src="docs/screenshots/system-popover-light.png" alt="BatteryBullet System Settings Popover (Light Mode)" width="300" /><br />
+        <sub><b>Control Center Popover — Light Mode</b><br />Native macOS battery menu, aligned limit stops, quick actions, and quiet telemetry</sub>
       </td>
       <td align="center" width="50%">
-        <img src="docs/screenshots/popover-light.png" alt="BatteryBullet Popover (Light Mode)" width="390" /><br />
-        <sub><b>Tactile Menu Bar Popover — Light Mode</b><br />Anodized aluminum surface with Signal Orange hardware limit detent</sub>
+        <img src="docs/screenshots/system-popover-dark.png" alt="BatteryBullet System Settings Popover (Dark Mode)" width="300" /><br />
+        <sub><b>Control Center Popover — Dark Mode</b><br />Clean dark vibrancy with connected accessories and ⌘⇧B HUD toggle</sub>
       </td>
     </tr>
   </table>
 </div>
 
-### Expandable Instrument Dashboard
+| Battery Settings — Light Mode | Battery Settings — Dark Mode |
+| :---: | :---: |
+| ![System Settings Battery Light](docs/screenshots/system-settings-battery-light.png) | ![System Settings Battery Dark](docs/screenshots/system-settings-battery-dark.png) |
+| Native grouped `Form` layout with charge limit slider, Sailing Mode, Heat Protection, MagSafe LED, Cool-Charge Fan, and expandable USB-C PD rails | Identical calm native macOS hierarchy in Dark Mode with progressive `DisclosureGroup` hardware details |
+
+<div align="center">
+  <img src="docs/screenshots/system-settings-power-dark.png" alt="BatteryBullet System Settings Power & Usage Pane" width="780" /><br />
+  <sub><b>Power &amp; Usage Pane</b> — Live adapter/system/battery wattage, Apple Silicon <code>CPU / GPU / Neural Engine / Memory</code> breakdown, energy consumers, and Sleep History</sub>
+</div>
+
+### 2. Studio Instrument Theme *(Live-Switchable Hardware Console)*
+
+<div align="center">
+  <table>
+    <tr>
+      <td align="center" width="50%">
+        <img src="docs/screenshots/popover-dark.png" alt="BatteryBullet Studio Instrument Popover (Dark Mode)" width="360" /><br />
+        <sub><b>Studio Popover — Dark Mode</b><br />Live wall bypass schematic, 5% detent slider, quick actions, and connected devices</sub>
+      </td>
+      <td align="center" width="50%">
+        <img src="docs/screenshots/popover-light.png" alt="BatteryBullet Studio Instrument Popover (Light Mode)" width="360" /><br />
+        <sub><b>Studio Popover — Light Mode</b><br />Anodized aluminum surface with Signal Orange hardware limit detent</sub>
+      </td>
+    </tr>
+  </table>
+</div>
 
 | Power Flow, Silicon Rails & Sleep Forensics | Charge Control, Cool-Charge Fan & USB-C Matrix |
 | :---: | :---: |
 | ![Power Flow Dashboard](docs/screenshots/dashboard-power-dark.png) | ![Charge & Hardware Dashboard](docs/screenshots/dashboard-charge-dark.png) |
 | Live oscilloscope, `CPU/GPU/ANE/DRAM` power rails, Per-App Energy Hogs, and Overnight Vampire-Drain Detective | Charge limit dial, Cool-Charge SMC fan curve, named USB-C charger fingerprint & throttled-cable audit, 5-PDO rail matrix, and 3-cell `ΔmV` balance |
 
+<details>
+<summary><b>More Studio Instrument Views — Smart Profiles, Longevity, System &amp; Light Mode</b></summary>
+<br />
+
 | Auto-Switching Smart Profiles & Routine Trainer | Longevity Score, Thermal Audit & Internal Resistance |
 | :---: | :---: |
 | ![Smart Profiles Dashboard](docs/screenshots/dashboard-profiles-dark.png) | ![Longevity & Health Dashboard](docs/screenshots/dashboard-longevity-dark.png) |
 | Anti-flap auto-switching profiles, Adaptive Routine Trainer with Just-in-Time pre-charge, and automatic Low Power Mode | Composite Longevity Score (`S`–`C`), capacity & thermal trends, cycle-to-80% projection, and live pack DC resistance (`mΩ`) |
-
-<details>
-<summary><b>More Screenshots — System &amp; Daemon + Light Mode Dashboard</b></summary>
-<br />
 
 | System & Daemon (Launch at Login, HUD, Notifications & SMC Keys) | Power Flow Dashboard — Light Mode |
 | :---: | :---: |
@@ -65,6 +97,7 @@
 
 | Capability | **BatteryBullet v2.0 (Open Source)** | AlDente Free | AlDente Pro (Paid) |
 | :--- | :---: | :---: | :---: |
+| **Dual Live-Switchable Themes** | **Yes** (`System Settings` native macOS + `Studio Instrument` console) | No | No |
 | **Hardware Charge Limit (20–100%)** | **Yes** (M1–M5 adaptive SMC) | Yes | Yes |
 | **macOS 27 / Apple M5 Native Firmware Limit** | **Yes** (`NativeChargeLimit`, survives sleep & reboot) | No | Partial |
 | **Direct Wall Power Bypass** | **Yes** (`0W` battery rest) | Yes | Yes |

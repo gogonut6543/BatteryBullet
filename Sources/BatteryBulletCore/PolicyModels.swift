@@ -280,3 +280,35 @@ public enum MenuBarStyle: String, Codable, Sendable, CaseIterable {
         }
     }
 }
+
+public enum AppTheme: String, Codable, Sendable, CaseIterable, Identifiable {
+    case systemSettings
+    case studioInstrument
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .systemSettings: return "System Settings"
+        case .studioInstrument: return "Studio Instrument"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .systemSettings: return "Native macOS Control Center & grouped Settings"
+        case .studioInstrument: return "Hardware console with live power topology"
+        }
+    }
+
+    public static func fromCLIArg(_ arg: String) -> AppTheme? {
+        switch arg.lowercased() {
+        case "system", "systemsettings", "macos", "native":
+            return .systemSettings
+        case "studio", "studioinstrument", "instrument", "console":
+            return .studioInstrument
+        default:
+            return nil
+        }
+    }
+}
