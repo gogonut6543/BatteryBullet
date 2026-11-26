@@ -573,6 +573,13 @@ func runDaemonTests() -> BBTestSuiteResult {
 
         // Peer authorization & DaemonInstaller plist checks
         r.expect(BatteryBulletIPCServer.isAuthorizedPeer(uid: 0) == true, "Peer auth always allows root UID 0")
+
+        // A daemon that is slow to answer is still running. Only a missing daemon may be replaced by
+        // local control, otherwise the app would set a second limit behind the daemon's back.
+        r.expect(BatteryBulletIPCClient.meansDaemonIsRunning(IPCError.timeout), "A timed-out request means a daemon is running (no local fallback)")
+        r.expect(BatteryBulletIPCClient.meansDaemonIsRunning(IPCError.malformedMessage("Empty response from daemon")), "A broken reply means a daemon is running (no local fallback)")
+        r.expect(!BatteryBulletIPCClient.meansDaemonIsRunning(IPCError.connectFailed("/nonexistent.sock", ENOENT)), "A missing socket means no daemon (local fallback allowed)")
+        r.expect(!BatteryBulletIPCClient.meansDaemonIsRunning(IPCError.connectFailed("/stale.sock", ECONNREFUSED)), "A refused connection means no daemon (local fallback allowed)")
         r.expect(BatteryBulletIPCServer.isAuthorizedPeer(uid: geteuid()) == true, "Peer auth allows current effective UID")
 
         let plistXML = DaemonInstaller.generateLaunchDaemonPlist()

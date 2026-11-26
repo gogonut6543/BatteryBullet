@@ -184,6 +184,7 @@ public final class BatteryBulletIPCClient: @unchecked Sendable {
 
         let candidates = candidateSocketPaths()
         var lastFailureMessage = "Daemon not running"
+        var daemonIsRunningButDidNotAnswer = false
 
         for path in candidates {
             let result = sendOnce(payload: payload, socketPath: path, timeout: timeout)
@@ -194,18 +195,40 @@ public final class BatteryBulletIPCClient: @unchecked Sendable {
                 lock.unlock()
                 return response
             case .failure(let error):
-                lastFailureMessage = error.localizedDescription
+                if Self.meansDaemonIsRunning(error) {
+                    daemonIsRunningButDidNotAnswer = true
+                    lastFailureMessage = "The daemon is busy and did not answer in time; the command may still be applied"
+                } else if !daemonIsRunningButDidNotAnswer {
+                    lastFailureMessage = error.localizedDescription
+                }
                 // Continue trying fallback socket path when auto-discovering.
             }
         }
 
-        // No daemon answered. When auto-discovering, let the app or CLI handle the command itself
-        // (on macOS 27 it can drive the built-in charge limit without root).
-        if explicitSocketPath == nil, let fallback = Self.localFallback, let response = fallback(command) {
+        // A daemon that is running but slow is still in charge of the hardware. Handling the command
+        // locally as well would set a second, different limit behind its back, so only do that when
+        // no daemon is there at all (on macOS 27 the app or CLI can then drive the built-in limit).
+        if !daemonIsRunningButDidNotAnswer,
+           explicitSocketPath == nil,
+           let fallback = Self.localFallback,
+           let response = fallback(command) {
             return response
         }
 
         return DaemonResponse(ok: false, message: lastFailureMessage)
+    }
+
+    /// Whether a failed request shows that a daemon is listening on the socket, as opposed to
+    /// there being no daemon to talk to.
+    public static func meansDaemonIsRunning(_ error: Error) -> Bool {
+        guard let ipcError = error as? IPCError else { return false }
+        switch ipcError {
+        case .timeout, .malformedMessage, .unauthorizedPeer:
+            // The socket accepted the connection (or is too swamped to), so something is serving it.
+            return true
+        case .connectFailed, .socketPathTooLong, .socketCreationFailed, .bindFailed, .listenFailed:
+            return false
+        }
     }
 
     /// Optional in-process handler used when no daemon is reachable. Set once at launch.
