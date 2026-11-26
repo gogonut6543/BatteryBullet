@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 import SwiftUI
 import AppKit
+import QuartzCore
 import BatteryBulletCore
 
 // MARK: - Launch Arguments Configuration
@@ -12,6 +13,9 @@ struct AppLaunchOptions {
     /// Diagnostics: with `--close-dashboard-after`, reopen and close the Dashboard this many times
     /// in one process, so memory can be compared after the 1st and the Nth cycle (leak check).
     var dashboardCycles: Int = 1
+    /// Diagnostics: with `--open-dashboard`, step through every pane this many times, one pane per
+    /// second, so the cost of switching panes can be sampled without a person clicking.
+    var paneTourRounds: Int = 0
     var initialTab: DashboardTab? = nil
     var initialTheme: AppTheme? = nil
     var demoMode: Bool = false
@@ -36,6 +40,11 @@ struct AppLaunchOptions {
             case "--dashboard-cycles":
                 if i + 1 < args.count, let count = Int(args[i + 1]), count > 0 {
                     opts.dashboardCycles = min(count, 200)
+                    i += 1
+                }
+            case "--pane-tour":
+                if i + 1 < args.count, let rounds = Int(args[i + 1]), rounds > 0 {
+                    opts.paneTourRounds = min(rounds, 50)
                     i += 1
                 }
             case "--tab":
@@ -168,7 +177,28 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                 self?.openAndFocusDashboard()
                 self?.scheduleAutoCloseIfRequested()
+                self?.startPaneTourIfRequested()
             }
+        }
+    }
+
+    /// Steps through the dashboard panes once a second (diagnostics, see `--pane-tour`).
+    private func startPaneTourIfRequested() {
+        let rounds = AppLaunchOptions.current.paneTourRounds
+        guard rounds > 0 else { return }
+        let order: [DashboardTab] = [.charge, .power, .profiles, .longevity, .system]
+        paneTourStep(order: order, index: 0, remaining: rounds * order.count, delay: 3.0)
+    }
+
+    private func paneTourStep(order: [DashboardTab], index: Int, remaining: Int, delay: TimeInterval) {
+        guard remaining > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.dashboardWindow != nil else { return }
+            let tab = order[index % order.count]
+            let started = CACurrentMediaTime()
+            self.viewModel?.setActiveDashboardTab(tab)
+            self.logPaneSwitchTime(since: started, label: tab.title)
+            self.paneTourStep(order: order, index: index + 1, remaining: remaining - 1, delay: 1.0)
         }
     }
 
@@ -229,6 +259,23 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 self?.openAndFocusDashboard()
                 self?.scheduleAutoCloseIfRequested()
             }
+        }
+    }
+
+    /// Prints how long the main thread stayed busy drawing a pane switch that began at `started`.
+    /// SwiftUI updates, lays out and commits a frame at the end of a run-loop turn, so the end of
+    /// the first turn is when the new pane is on screen.
+    private func logPaneSwitchTime(since started: CFTimeInterval, label: String) {
+        var observer: CFRunLoopObserver?
+        observer = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault, CFRunLoopActivity.beforeWaiting.rawValue, false, CFIndex.max
+        ) { _, _ in
+            let elapsed = (CACurrentMediaTime() - started) * 1000
+            fputs(String(format: "pane-tour: %@ drawn in %.0f ms\n", label, elapsed), stderr)
+            observer = nil
+        }
+        if let observer {
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
         }
     }
 
