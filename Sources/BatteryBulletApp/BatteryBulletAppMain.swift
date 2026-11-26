@@ -186,6 +186,10 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private func startPaneTourIfRequested() {
         let rounds = AppLaunchOptions.current.paneTourRounds
         guard rounds > 0 else { return }
+        // A tour started from a shell opens behind the app that launched it, and macOS neither
+        // draws nor refreshes a covered window. Keep it above other windows while it is timed.
+        dashboardWindow?.level = .floating
+        dashboardWindow?.orderFrontRegardless()
         let order: [DashboardTab] = [.charge, .power, .profiles, .longevity, .system]
         paneTourStep(order: order, index: 0, remaining: rounds * order.count, delay: 3.0)
     }
@@ -271,7 +275,11 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             kCFAllocatorDefault, CFRunLoopActivity.beforeWaiting.rawValue, false, CFIndex.max
         ) { _, _ in
             let elapsed = (CACurrentMediaTime() - started) * 1000
-            fputs(String(format: "pane-tour: %@ drawn in %.0f ms\n", label, elapsed), stderr)
+            // macOS does not draw a window that other windows cover, so say when that happened:
+            // such a time leaves out the drawing and is not comparable with a visible one.
+            let isOnScreen = self.dashboardWindow?.occlusionState.contains(.visible) ?? false
+            let note = isOnScreen ? "" : " (window covered, drawing not included)"
+            fputs(String(format: "pane-tour: %@ drawn in %.0f ms%@\n", label, elapsed, note), stderr)
             observer = nil
         }
         if let observer {
