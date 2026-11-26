@@ -137,17 +137,39 @@ public struct SMCKeyProbeResult: Sendable, Equatable {
     }
 }
 
-/// Thread-safe AppleSMC IOKit connection wrapper.
+/// Thread-safe AppleSMC IOKit connection wrapper with in-memory KeyInfo cache.
 public final class SMCConnection: @unchecked Sendable {
     public static let shared = SMCConnection()
 
+    private struct CachedKeyInfo {
+        let exists: Bool
+        let dataSize: UInt32
+        let dataTypeBytes: (CChar, CChar, CChar, CChar, CChar)
+        let dataType: String
+        let dataAttributes: UInt8
+    }
+
     private let lock = NSLock()
     private var conn: io_connect_t = 0
+    private var keyInfoCache: [String: CachedKeyInfo] = [:]
 
     public init() {}
 
     deinit {
         close()
+    }
+
+    /// Number of SMC keys currently cached in the KeyInfo table (skips kSMCGetKeyInfo round-trips).
+    public var cachedKeyInfoCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return keyInfoCache.count
+    }
+
+    public func clearKeyInfoCache() {
+        lock.lock()
+        keyInfoCache.removeAll()
+        lock.unlock()
     }
 
     private func ensureOpenLocked() -> io_connect_t? {
@@ -172,6 +194,7 @@ public final class SMCConnection: @unchecked Sendable {
             bb_smc_close(conn)
             conn = 0
         }
+        keyInfoCache.removeAll()
     }
 
     public func probeKey(_ key: String) -> SMCKeyProbeResult {
@@ -191,6 +214,24 @@ public final class SMCConnection: @unchecked Sendable {
         let typeStr = withUnsafeBytes(of: raw.dataType) { buf -> String in
             let chars = buf.prefix(4).map { UInt8($0) }
             return String(bytes: chars, encoding: .ascii) ?? ""
+        }
+        // Populate KeyInfo cache on definitive probe result
+        if raw.exists && !raw.privilegeDenied && raw.dataSize > 0 && raw.dataSize <= 32 {
+            keyInfoCache[key] = CachedKeyInfo(
+                exists: true,
+                dataSize: raw.dataSize,
+                dataTypeBytes: raw.dataType,
+                dataType: typeStr,
+                dataAttributes: raw.dataAttributes
+            )
+        } else if !raw.exists && raw.infoKernReturn == kIOReturnSuccess {
+            keyInfoCache[key] = CachedKeyInfo(
+                exists: false,
+                dataSize: 0,
+                dataTypeBytes: (0, 0, 0, 0, 0),
+                dataType: "",
+                dataAttributes: 0
+            )
         }
         return SMCKeyProbeResult(
             key: key,
@@ -215,9 +256,65 @@ public final class SMCConnection: @unchecked Sendable {
         guard let c = ensureOpenLocked() else {
             return .failure(.smcUnavailable)
         }
+
+        // Fast path: resolve cached KeyInfo so readKey executes ONE kernel call instead of TWO
+        let info: CachedKeyInfo
+        if let cached = keyInfoCache[key] {
+            if !cached.exists {
+                return .failure(.unsupportedOnThisHardware("SMC key '\(key)' absent (cached)"))
+            }
+            info = cached
+        } else {
+            var sz: UInt32 = 0
+            var rawType: (CChar, CChar, CChar, CChar, CChar) = (0, 0, 0, 0, 0)
+            var attr: UInt8 = 0
+            var krInfo: Int32 = 0
+            let exists: Bool = key.withCString { ptr in
+                withUnsafeMutableBytes(of: &rawType) { typeBuf in
+                    let charPtr = typeBuf.bindMemory(to: CChar.self).baseAddress
+                    return bb_smc_key_exists(c, ptr, &sz, charPtr, &attr, &krInfo)
+                }
+            }
+            if !exists {
+                if krInfo == HardwareError.kIOReturnNotPrivilegedCode {
+                    return .failure(.notPrivileged("SMC key '\(key)' info denied (\(HardwareError.formatIOReturn(krInfo)))"))
+                }
+                if krInfo == kIOReturnSuccess {
+                    keyInfoCache[key] = CachedKeyInfo(
+                        exists: false,
+                        dataSize: 0,
+                        dataTypeBytes: (0, 0, 0, 0, 0),
+                        dataType: "",
+                        dataAttributes: 0
+                    )
+                }
+                return .failure(.unsupportedOnThisHardware("SMC key '\(key)' absent (kr=\(HardwareError.formatIOReturn(krInfo)))"))
+            }
+            guard sz > 0 && sz <= 32 else {
+                return .failure(.unsupportedOnThisHardware("SMC key '\(key)' invalid size \(sz)"))
+            }
+            let typeStr = withUnsafeBytes(of: rawType) { buf -> String in
+                let chars = buf.prefix(4).map { UInt8($0) }
+                return String(bytes: chars, encoding: .ascii) ?? ""
+            }
+            let newInfo = CachedKeyInfo(
+                exists: true,
+                dataSize: sz,
+                dataTypeBytes: rawType,
+                dataType: typeStr,
+                dataAttributes: attr
+            )
+            keyInfoCache[key] = newInfo
+            info = newInfo
+        }
+
         var res = BBSMCReadResult()
-        let ok = key.withCString { ptr in
-            bb_smc_read_key(c, ptr, &res)
+        var dtype = info.dataTypeBytes
+        let ok: Bool = key.withCString { ptr in
+            withUnsafeBytes(of: &dtype) { typeBuf in
+                let charPtr = typeBuf.bindMemory(to: CChar.self).baseAddress
+                return bb_smc_read_key_with_info(c, ptr, info.dataSize, charPtr, info.dataAttributes, &res)
+            }
         }
         if !ok {
             if res.kernReturn == HardwareError.kIOReturnNotPrivilegedCode {
@@ -225,19 +322,15 @@ public final class SMCConnection: @unchecked Sendable {
             }
             return .failure(.unsupportedOnThisHardware("SMC key '\(key)' unreadable (kr=\(HardwareError.formatIOReturn(res.kernReturn)), smc=\(res.smcResult))"))
         }
-        let typeStr = withUnsafeBytes(of: res.dataType) { buf -> String in
-            let chars = buf.prefix(4).map { UInt8($0) }
-            return String(bytes: chars, encoding: .ascii) ?? ""
-        }
         let size = min(Int(res.dataSize), 32)
         let bytes = withUnsafeBytes(of: res.bytes) { buf in
             Array(buf.prefix(size))
         }
         return .success(SMCKeyReading(
             key: key,
-            dataType: typeStr,
+            dataType: info.dataType,
             dataSize: size,
-            dataAttributes: res.dataAttributes,
+            dataAttributes: info.dataAttributes,
             bytes: bytes
         ))
     }

@@ -10,7 +10,7 @@ import BatteryBulletIntelligence
 
 // MARK: - Dashboard Navigation Tabs
 
-public enum DashboardTab: String, CaseIterable, Identifiable {
+public enum DashboardTab: String, CaseIterable, Identifiable, Sendable {
     case power
     case charge
     case profiles
@@ -63,7 +63,7 @@ public enum DashboardTab: String, CaseIterable, Identifiable {
 
 // MARK: - Live Rolling Sparkline Point
 
-public struct LiveTelemetryPoint: Identifiable, Equatable {
+public struct LiveTelemetryPoint: Identifiable, Equatable, Sendable {
     public let id = UUID()
     public let index: Int
     public let timestamp: Date
@@ -88,6 +88,515 @@ public struct BBToast: Identifiable, Equatable {
     }
 }
 
+// MARK: - Thread-Safe Background Poll State & Render Keys
+
+private struct MenuBarRenderKey: Equatable, Sendable {
+    let style: MenuBarStyle
+    let soc: Int
+    let wallTenthW: Int
+    let sysTenthW: Int
+    let batTenthW: Int
+    let tempHalfC: Int
+    let isExternal: Bool
+    let isCharging: Bool
+    let flowMode: PowerFlowMode
+    let controlState: DaemonControlState
+    let chargeLimit: Int
+    let daemonReachable: Bool
+}
+
+private struct PollConfigSnapshot: Sendable {
+    var isPopoverVisible: Bool = false
+    var isDashboardVisible: Bool = false
+    var isHUDVisible: Bool = false
+    var selectedTab: DashboardTab = .power
+    var menuBarStyle: MenuBarStyle = .precisionPill
+    var autoSwitchProfiles: Bool = true
+    var notificationPrefs: NotificationPreferences = .init()
+    var policy: ChargePolicy = .init()
+    var calibration: CalibrationState = .init()
+    var fanControl: CoolChargeFanConfig = .init()
+    var lowPowerPolicy: LowPowerModePolicy = .init()
+    var profiles: [AutomationProfile] = []
+    var isDemoMode: Bool = false
+    var isSystemSleeping: Bool = false
+
+    var hasAnyVisibleSurface: Bool {
+        isPopoverVisible || isDashboardVisible || isHUDVisible
+    }
+}
+
+private struct BackgroundPollResult: Sendable {
+    var hasRealHardware: Bool
+    var snapshot: BatteryTelemetrySnapshot
+    var daemonReachable: Bool
+    var daemonInstalled: Bool?
+    var activeSocketPath: String?
+    var daemonStatus: DaemonStatus?
+    var powerRails: PowerRailBreakdown?
+    var topEnergyApps: [AppEnergyUsage]?
+    var sleepForensics: SleepForensicsReport?
+    var connectedDevices: [ConnectedDeviceBattery]?
+    var conflicts: [ConflictItem]?
+    var currentCharger: ChargerFingerprint?
+    var savedChargers: [ChargerFingerprint]?
+    var currentWiFiSSID: String??
+    var reloadedProfiles: [AutomationProfile]?
+    var autoSwitchDecision: AutoSwitchDecision?
+    var routineSlots: [RoutineSlot]?
+    var routinePrediction: RoutinePrediction?
+    var resistanceSamples: [InternalResistanceSample]?
+    var resistanceInterpretation: String?
+    var dailySummaries: [DailyHealthSummary]?
+    var calibrationRecords: [CalibrationRecord]?
+    var longevityReport: LongevityReport?
+    var updatedMenuBarKey: MenuBarRenderKey?
+    var didPowerSourceChange: Bool
+    var shouldPublishToUI: Bool
+}
+
+// MARK: - Dedicated Off-Main `.utility` E-Core Telemetry Worker
+
+/// Owns all background polling state and DispatchSourceTimer off `@MainActor`, ensuring
+/// zero main-thread wakeups on idle ticks when nothing visible in the menu bar changed.
+private final class TelemetryPollWorker: @unchecked Sendable {
+    let telemetryQueue = DispatchQueue(label: "com.batterybullet.telemetry.poll", qos: .utility)
+
+    let telemetryProvider: HardwareTelemetryProvider
+    let ipcClient: BatteryBulletIPCClient
+    let longevityStore: LongevityStore
+    let longevityAnalyzer: LongevityAnalyzer
+    let automationEngine: AutomationEngine
+    let autoSwitchCoordinator: AutoSwitchCoordinator
+    let routineTrainer: RoutineTrainer
+
+    private let stateLock = NSLock()
+    private var sharedConfig = PollConfigSnapshot()
+    private var pollTimer: DispatchSourceTimer?
+    private var currentPollInterval: TimeInterval = 0
+    private var isPollInFlight: Bool = false
+
+    // Cadence timestamps (strictly accessed on `telemetryQueue`)
+    private var lastEnergyHogsAt: Date = .distantPast
+    private var lastSleepForensicsAt: Date = .distantPast
+    private var lastConnectedDevicesAt: Date = .distantPast
+    private var lastConflictsAt: Date = .distantPast
+    private var lastLongevityAt: Date = .distantPast
+    private var lastAutomationEvalAt: Date = .distantPast
+    private var lastDaemonInstalledCheckAt: Date = .distantPast
+    private var lastNotificationEvalAt: Date = .distantPast
+    private var cachedCapabilities: SMCCapabilities?
+    private var lastPublishedMenuBarKey: MenuBarRenderKey?
+    private var lastObservedExternalConnected: Bool?
+    private var lastObservedAdapterWatts: Int = -1
+    private var cachedTopAppsForNotifications: [AppEnergyUsage] = []
+    private var cachedDevicesForNotifications: [ConnectedDeviceBattery] = []
+    private var cachedChargerForNotifications: ChargerFingerprint?
+
+    init(
+        telemetryProvider: HardwareTelemetryProvider,
+        ipcClient: BatteryBulletIPCClient,
+        longevityStore: LongevityStore,
+        longevityAnalyzer: LongevityAnalyzer,
+        automationEngine: AutomationEngine,
+        autoSwitchCoordinator: AutoSwitchCoordinator,
+        routineTrainer: RoutineTrainer
+    ) {
+        self.telemetryProvider = telemetryProvider
+        self.ipcClient = ipcClient
+        self.longevityStore = longevityStore
+        self.longevityAnalyzer = longevityAnalyzer
+        self.automationEngine = automationEngine
+        self.autoSwitchCoordinator = autoSwitchCoordinator
+        self.routineTrainer = routineTrainer
+    }
+
+    deinit {
+        stopTimer()
+    }
+
+    func updateConfig(_ update: (inout PollConfigSnapshot) -> Void) {
+        stateLock.lock()
+        update(&sharedConfig)
+        stateLock.unlock()
+    }
+
+    func readConfig() -> PollConfigSnapshot {
+        stateLock.lock()
+        let copy = sharedConfig
+        stateLock.unlock()
+        return copy
+    }
+
+    func resetDashboardTabTimers() {
+        telemetryQueue.async { [weak self] in
+            guard let self else { return }
+            self.lastEnergyHogsAt = .distantPast
+            self.lastSleepForensicsAt = .distantPast
+            self.lastLongevityAt = .distantPast
+            if !self.readConfig().isPopoverVisible {
+                self.lastConnectedDevicesAt = .distantPast
+            }
+        }
+    }
+
+    func stopTimer() {
+        stateLock.lock()
+        pollTimer?.cancel()
+        pollTimer = nil
+        currentPollInterval = 0
+        stateLock.unlock()
+    }
+
+    func scheduleTimer(
+        interval: TimeInterval,
+        leeway: DispatchTimeInterval,
+        forceReset: Bool,
+        onTick: @escaping @Sendable () -> Void
+    ) {
+        stateLock.lock()
+        if !forceReset, pollTimer != nil, abs(currentPollInterval - interval) < 0.05 {
+            stateLock.unlock()
+            return
+        }
+        pollTimer?.cancel()
+        currentPollInterval = interval
+        let timer = DispatchSource.makeTimerSource(queue: telemetryQueue)
+        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: leeway)
+        timer.setEventHandler(handler: onTick)
+        timer.resume()
+        pollTimer = timer
+        stateLock.unlock()
+    }
+
+    func dispatchPoll(
+        forceDeep: Bool,
+        tabTrigger: Bool,
+        bypassChangeGate: Bool,
+        delay: TimeInterval = 0,
+        onDemoTick: @escaping @Sendable () -> Void,
+        onResult: @escaping @Sendable (BackgroundPollResult) -> Void
+    ) {
+        let block: @Sendable () -> Void = { [weak self] in
+            self?.runPoll(
+                forceDeep: forceDeep,
+                tabTrigger: tabTrigger,
+                bypassChangeGate: bypassChangeGate,
+                onDemoTick: onDemoTick,
+                onResult: onResult
+            )
+        }
+        if delay > 0 {
+            telemetryQueue.asyncAfter(deadline: .now() + delay, execute: block)
+        } else {
+            telemetryQueue.async(execute: block)
+        }
+    }
+
+    func runPoll(
+        forceDeep: Bool,
+        tabTrigger: Bool,
+        bypassChangeGate: Bool,
+        onDemoTick: @escaping @Sendable () -> Void,
+        onResult: @escaping @Sendable (BackgroundPollResult) -> Void
+    ) {
+        let cfg = readConfig()
+        guard !cfg.isSystemSleeping else { return }
+
+        if cfg.isDemoMode {
+            onDemoTick()
+            return
+        }
+
+        stateLock.lock()
+        if isPollInFlight && !forceDeep {
+            stateLock.unlock()
+            return
+        }
+        isPollInFlight = true
+        stateLock.unlock()
+
+        defer {
+            stateLock.lock()
+            isPollInFlight = false
+            stateLock.unlock()
+        }
+
+        autoreleasepool {
+            let now = Date()
+
+            // 1. Lightweight core hardware snapshot + cached SMC capabilities
+            var liveSnap = telemetryProvider.readSnapshot()
+            let hasRealHardware = BatteryBulletViewModel.snapshotHasLiveHardware(liveSnap)
+            if hasRealHardware {
+                if cachedCapabilities == nil || forceDeep {
+                    cachedCapabilities = telemetryProvider.detectCapabilities()
+                }
+                if liveSnap.smcCapabilities.detectedSMCKeys.isEmpty,
+                   let caps = cachedCapabilities,
+                   !caps.detectedSMCKeys.isEmpty {
+                    liveSnap.smcCapabilities = caps
+                }
+
+                // Always record throttled 30s longevity sample & O(1) routine observation
+                longevityStore.record(snapshot: liveSnap)
+                routineTrainer.observe(snapshot: liveSnap)
+            }
+
+            let didPowerSourceChange =
+                (lastObservedExternalConnected != nil && lastObservedExternalConnected != liveSnap.isExternalConnected) ||
+                (lastObservedAdapterWatts != -1 && lastObservedAdapterWatts != liveSnap.adapter.ratedWatts)
+            lastObservedExternalConnected = liveSnap.isExternalConnected
+            lastObservedAdapterWatts = liveSnap.adapter.ratedWatts
+
+            // 2. Query daemon (or macOS 27 native local fallback) over fast Unix socket
+            let reachable = ipcClient.isDaemonReachable()
+            let socketPath = ipcClient.activeSocketPath
+            let statusResp = ipcClient.send(.getStatus, timeout: 1.2)
+            let resolvedDaemonStatus: DaemonStatus? = statusResp.ok ? statusResp.status : nil
+
+            let effectivePolicy = resolvedDaemonStatus?.activePolicy ?? cfg.policy
+            let effectiveCalibration = resolvedDaemonStatus?.calibration ?? cfg.calibration
+            let effectiveControlState: DaemonControlState = {
+                if let st = resolvedDaemonStatus, (reachable || st.isConnectedToHardware) {
+                    return st.controlState
+                }
+                return BatteryBulletViewModel.inferredControlState(
+                    snapshot: liveSnap,
+                    policy: effectivePolicy,
+                    calibration: effectiveCalibration
+                )
+            }()
+
+            var daemonInstalledUpdate: Bool? = nil
+            if forceDeep || (cfg.isDashboardVisible && cfg.selectedTab == .system) || now.timeIntervalSince(lastDaemonInstalledCheckAt) >= 60.0 {
+                lastDaemonInstalledCheckAt = now
+                daemonInstalledUpdate = DaemonInstaller.isInstalled()
+            }
+
+            // 3. Surface- & tab-scoped expensive telemetry (ZERO unnecessary calls when hidden!)
+            let isPowerTabVisible = cfg.isDashboardVisible && cfg.selectedTab == .power
+            let isChargeTabVisible = cfg.isDashboardVisible && cfg.selectedTab == .charge
+            let isProfilesTabVisible = cfg.isDashboardVisible && cfg.selectedTab == .profiles
+            let isLongevityTabVisible = cfg.isDashboardVisible && cfg.selectedTab == .longevity
+            let isSystemTabVisible = cfg.isDashboardVisible && cfg.selectedTab == .system
+
+            var newRails: PowerRailBreakdown? = nil
+            if hasRealHardware && (cfg.isHUDVisible || isPowerTabVisible) {
+                newRails = telemetryProvider.readPowerRails()
+            }
+
+            var newTopApps: [AppEnergyUsage]? = nil
+            if isPowerTabVisible && (forceDeep || tabTrigger || now.timeIntervalSince(lastEnergyHogsAt) >= 4.0) {
+                lastEnergyHogsAt = now
+                let remainingWh = Double(liveSnap.capacity.currentCapacityMah) * liveSnap.powerFlow.batteryVoltageVolts / 1000.0
+                let apps = telemetryProvider.sampleTopEnergyApps(
+                    limit: 8,
+                    totalSystemWatts: max(4.0, liveSnap.powerFlow.systemLoadWatts),
+                    batteryRemainingWh: max(5.0, remainingWh)
+                )
+                cachedTopAppsForNotifications = apps
+                newTopApps = apps
+            }
+
+            var newSleepForensics: SleepForensicsReport? = nil
+            if hasRealHardware && isPowerTabVisible && (forceDeep || now.timeIntervalSince(lastSleepForensicsAt) >= 120.0) {
+                lastSleepForensicsAt = now
+                newSleepForensics = telemetryProvider.readSleepForensics()
+            }
+
+            var newDevices: [ConnectedDeviceBattery]? = nil
+            if hasRealHardware && (cfg.isPopoverVisible || cfg.isDashboardVisible) && (forceDeep || now.timeIntervalSince(lastConnectedDevicesAt) >= 30.0) {
+                lastConnectedDevicesAt = now
+                let devs = telemetryProvider.readConnectedDevices()
+                cachedDevicesForNotifications = devs
+                newDevices = devs
+            }
+
+            var newConflicts: [ConflictItem]? = nil
+            if (cfg.isPopoverVisible || isSystemTabVisible) && (forceDeep || now.timeIntervalSince(lastConflictsAt) >= 60.0) {
+                lastConflictsAt = now
+                newConflicts = telemetryProvider.detectConflicts()
+            }
+
+            // Chargers & Automation Profile auto-switch evaluation
+            var newCurrentCharger: ChargerFingerprint? = nil
+            var newSavedChargers: [ChargerFingerprint]? = nil
+            var newWiFiSSID: String?? = nil
+            var newProfiles: [AutomationProfile]? = nil
+            var switchDecision: AutoSwitchDecision? = nil
+
+            let automationInterval: TimeInterval = cfg.hasAnyVisibleSurface ? 15.0 : 60.0
+            let shouldEvaluateAutomation =
+                forceDeep ||
+                didPowerSourceChange ||
+                (isChargeTabVisible && now.timeIntervalSince(lastAutomationEvalAt) >= 10.0) ||
+                (isProfilesTabVisible && now.timeIntervalSince(lastAutomationEvalAt) >= 10.0) ||
+                (cfg.autoSwitchProfiles && now.timeIntervalSince(lastAutomationEvalAt) >= automationInterval)
+
+            if shouldEvaluateAutomation && hasRealHardware {
+                lastAutomationEvalAt = now
+                let currentCh = telemetryProvider.currentChargerFingerprint(snapshot: liveSnap)
+                cachedChargerForNotifications = currentCh
+                newCurrentCharger = currentCh
+
+                if isChargeTabVisible || isProfilesTabVisible || forceDeep {
+                    newSavedChargers = telemetryProvider.allSavedChargers()
+                }
+
+                let activeProfiles: [AutomationProfile]
+                if forceDeep {
+                    let loaded = automationEngine.loadProfiles()
+                    activeProfiles = loaded.isEmpty ? cfg.profiles : loaded
+                    newProfiles = activeProfiles
+                } else {
+                    activeProfiles = cfg.profiles
+                }
+
+                if isProfilesTabVisible || forceDeep || activeProfiles.contains(where: { $0.isEnabled && $0.trigger.kind == .wifiSSID }) {
+                    newWiFiSSID = .some(automationEngine.currentWiFiSSID())
+                }
+
+                let decision = autoSwitchCoordinator.evaluateSwitch(
+                    engine: automationEngine,
+                    profiles: activeProfiles,
+                    snapshot: liveSnap,
+                    currentPolicy: effectivePolicy,
+                    charger: currentCh,
+                    now: now
+                )
+                switchDecision = decision
+            }
+
+            // Longevity & Adaptive Routine Analytics (ONLY when Longevity or Profiles tab is open!)
+            var newRoutineSlots: [RoutineSlot]? = nil
+            var newRoutinePred: RoutinePrediction? = nil
+            var newResistanceSamples: [InternalResistanceSample]? = nil
+            var newResistanceInterp: String? = nil
+            var newDailies: [DailyHealthSummary]? = nil
+            var newCalRecords: [CalibrationRecord]? = nil
+            var newLongevityReport: LongevityReport? = nil
+
+            if (isLongevityTabVisible || isProfilesTabVisible) && (forceDeep || now.timeIntervalSince(lastLongevityAt) >= 60.0) {
+                lastLongevityAt = now
+                let recent = longevityStore.recentSamples(hours: 24)
+
+                if hasRealHardware {
+                    routineTrainer.observe(samples: recent)
+                    newRoutineSlots = routineTrainer.routineSlots()
+                    newRoutinePred = routineTrainer.predict(now: now)
+                    newResistanceSamples = routineTrainer.resistanceSamples(limit: 40)
+                    newResistanceInterp = routineTrainer.resistanceHealthInterpretation()
+                }
+
+                if isLongevityTabVisible || forceDeep {
+                    let dailies = longevityStore.dailySummaries(days: 30)
+                    let calRecords = longevityStore.calibrationRecords()
+                    let analyzed = longevityAnalyzer.analyze(
+                        snapshot: liveSnap,
+                        samples: recent,
+                        dailies: dailies,
+                        calibrations: calRecords
+                    )
+                    newDailies = dailies.isEmpty ? BatteryBulletViewModel.synthesizedDailySummaries(for: liveSnap) : dailies
+                    newCalRecords = calRecords
+                    newLongevityReport = analyzed.recommendations.isEmpty
+                        ? BatteryBulletViewModel.synthesizedLongevityReport(for: liveSnap)
+                        : analyzed
+                }
+            }
+
+            // Smart Native Notifications (rate-limited, zero-alloc fast-path when disabled)
+            if hasRealHardware && cfg.notificationPrefs.enabled && (didPowerSourceChange || now.timeIntervalSince(lastNotificationEvalAt) >= 30.0) {
+                lastNotificationEvalAt = now
+                SmartNotificationManager.shared.evaluate(
+                    snapshot: liveSnap,
+                    hogs: cachedTopAppsForNotifications,
+                    devices: cachedDevicesForNotifications,
+                    prefs: cfg.notificationPrefs,
+                    controlState: effectiveControlState,
+                    matchedProfile: switchDecision?.match?.profile,
+                    charger: cachedChargerForNotifications
+                )
+            }
+
+            // 4. Menu-Bar-Only Visual Delta Gate: if NO surface is open and nothing visible in the
+            // menu bar changed (and no auto-switch triggered), skip dispatching to @MainActor completely!
+            let menuBarKey = MenuBarRenderKey(
+                style: cfg.menuBarStyle,
+                soc: liveSnap.stateOfCharge,
+                wallTenthW: Int((liveSnap.powerFlow.wallInputWatts * 10.0).rounded()),
+                sysTenthW: Int((liveSnap.powerFlow.systemLoadWatts * 10.0).rounded()),
+                batTenthW: Int((liveSnap.powerFlow.batteryPowerWatts * 10.0).rounded()),
+                tempHalfC: Int((liveSnap.thermals.batteryTempC * 2.0).rounded()),
+                isExternal: liveSnap.isExternalConnected,
+                isCharging: liveSnap.isCharging,
+                flowMode: liveSnap.powerFlow.flowMode,
+                controlState: effectiveControlState,
+                chargeLimit: effectivePolicy.chargeLimit,
+                daemonReachable: reachable
+            )
+
+            let menuBarChanged = (lastPublishedMenuBarKey != menuBarKey)
+            let mustApplySwitch = (switchDecision?.shouldApply == true)
+            let hasDeferredUIUpdates =
+                newRails != nil ||
+                newTopApps != nil ||
+                newSleepForensics != nil ||
+                newDevices != nil ||
+                newConflicts != nil ||
+                newCurrentCharger != nil ||
+                newSavedChargers != nil ||
+                newLongevityReport != nil ||
+                newRoutinePred != nil ||
+                daemonInstalledUpdate != nil
+
+            let shouldPublish: Bool
+            if cfg.hasAnyVisibleSurface {
+                shouldPublish = true
+            } else {
+                shouldPublish = bypassChangeGate || menuBarChanged || didPowerSourceChange || mustApplySwitch || !hasRealHardware
+            }
+
+            if !shouldPublish && !hasDeferredUIUpdates {
+                return
+            }
+
+            lastPublishedMenuBarKey = menuBarKey
+
+            let result = BackgroundPollResult(
+                hasRealHardware: hasRealHardware,
+                snapshot: liveSnap,
+                daemonReachable: reachable,
+                daemonInstalled: daemonInstalledUpdate,
+                activeSocketPath: socketPath,
+                daemonStatus: resolvedDaemonStatus,
+                powerRails: newRails,
+                topEnergyApps: newTopApps,
+                sleepForensics: newSleepForensics,
+                connectedDevices: newDevices,
+                conflicts: newConflicts,
+                currentCharger: newCurrentCharger,
+                savedChargers: newSavedChargers,
+                currentWiFiSSID: newWiFiSSID,
+                reloadedProfiles: newProfiles,
+                autoSwitchDecision: switchDecision,
+                routineSlots: newRoutineSlots,
+                routinePrediction: newRoutinePred,
+                resistanceSamples: newResistanceSamples,
+                resistanceInterpretation: newResistanceInterp,
+                dailySummaries: newDailies,
+                calibrationRecords: newCalRecords,
+                longevityReport: newLongevityReport,
+                updatedMenuBarKey: menuBarKey,
+                didPowerSourceChange: didPowerSourceChange,
+                shouldPublishToUI: shouldPublish
+            )
+            onResult(result)
+        }
+    }
+}
+
 // MARK: - Primary ViewModel
 
 @MainActor
@@ -103,7 +612,7 @@ public final class BatteryBulletViewModel: ObservableObject {
     @Published public var policy: ChargePolicy = ChargePolicy()
     @Published public var calibration: CalibrationState = CalibrationState()
 
-    // Live Sparkline History (up to 120 samples)
+    // Live Sparkline History (up to 120 samples when Dashboard open; trimmed to 30 when closed)
     @Published public var liveSeries: [LiveTelemetryPoint] = []
 
     // Energy Hogs & Conflicts
@@ -143,27 +652,37 @@ public final class BatteryBulletViewModel: ObservableObject {
 
     // v2.0 App Preferences (Launch at Login, Floating HUD, Smart Notifications)
     @Published public var launchAtLoginEnabled: Bool = false
+    @Published public var isPopoverVisible: Bool = false
+    @Published public var isDashboardVisible: Bool = false
     @Published public var isHUDVisible: Bool = false
     @Published public var hudHotkeyEnabled: Bool = true
     @Published public var notificationPrefs: NotificationPreferences = .init()
 
     // UI Preferences & State
-    @Published public var selectedTab: DashboardTab = .power
+    @Published public var selectedTab: DashboardTab = .power {
+        didSet {
+            syncSharedPollConfig()
+            if oldValue != selectedTab && isDashboardVisible {
+                triggerTabScopedRefresh()
+            }
+        }
+    }
     @Published public var menuBarStyle: MenuBarStyle = .precisionPill {
         didSet {
             UserDefaults.standard.set(menuBarStyle.rawValue, forKey: "BatteryBullet.menuBarStyle")
+            syncSharedPollConfig()
         }
     }
     @Published public var toast: BBToast? = nil
     @Published public var isBusyDaemonInstall: Bool = false
-    @Published public var isUIActive: Bool = true
+    @Published public var isUIActive: Bool = false
     @Published public var isDemoMode: Bool
     @Published public var isUsingSampleFallback: Bool = false
 
     /// Callback hooked by App entry so `batterybullet://dashboard` opens the Dashboard window cleanly.
     public var onOpenDashboardRequested: (() -> Void)?
 
-    // Dependencies
+    // Dependencies (all Sendable / thread-safe for off-main `.utility` polling)
     private let telemetryProvider = HardwareTelemetryProvider()
     private let ipcClient = BatteryBulletIPCClient()
     private let longevityStore = LongevityStore()
@@ -171,12 +690,17 @@ public final class BatteryBulletViewModel: ObservableObject {
     private let automationEngine = AutomationEngine()
     private let autoSwitchCoordinator = AutoSwitchCoordinator(cooldownSeconds: 60.0, isEnabled: true)
     private let routineTrainer = RoutineTrainer()
+    private let worker: TelemetryPollWorker
 
-    private var pollTask: Task<Void, Never>?
-    private var toastDismissTask: Task<Void, Never>?
+    private var isPollingStarted: Bool = false
+    private var isSystemSleeping: Bool = false
+
+    // Idle sparkline ring buffer (keeps max 30 pts without firing SwiftUI redraws while hidden)
+    private var idleSeriesBuffer: [LiveTelemetryPoint] = []
     private var sampleCounter: Int = 0
-    private var lastDeepRefreshAt: Date = .distantPast
-    private var lastSlowHardwareRefreshAt: Date = .distantPast
+    nonisolated(unsafe) private var toastDismissTask: Task<Void, Never>?
+    nonisolated(unsafe) private var sleepObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
 
     private static let autoSwitchKey = "BatteryBullet.v2.autoSwitchProfiles"
     private static let hudHotkeyKey = "BatteryBullet.v2.hudHotkeyEnabled"
@@ -185,6 +709,15 @@ public final class BatteryBulletViewModel: ObservableObject {
     public init(demoMode: Bool = false, initialTab: DashboardTab = .power, startPolling: Bool = true) {
         self.isDemoMode = demoMode
         self.selectedTab = initialTab
+        self.worker = TelemetryPollWorker(
+            telemetryProvider: telemetryProvider,
+            ipcClient: ipcClient,
+            longevityStore: longevityStore,
+            longevityAnalyzer: longevityAnalyzer,
+            automationEngine: automationEngine,
+            autoSwitchCoordinator: autoSwitchCoordinator,
+            routineTrainer: routineTrainer
+        )
 
         // Without the daemon, drive macOS's own charge limit directly (works on macOS 27, no root).
         if !demoMode {
@@ -214,18 +747,45 @@ public final class BatteryBulletViewModel: ObservableObject {
 
         // Keep HUD visibility state synchronized
         FloatingHUDController.shared.onVisibilityChanged = { [weak self] visible in
-            self?.isHUDVisible = visible
+            self?.setHUDVisible(visible)
         }
         self.isHUDVisible = FloatingHUDController.shared.isVisible
+        self.isUIActive = self.isPopoverVisible || self.isDashboardVisible || self.isHUDVisible
 
-        // Load initial profiles
+        // Load initial profiles once from disk
         let loaded = automationEngine.loadProfiles()
         self.profiles = loaded.isEmpty ? Self.fallbackDefaultProfiles() : loaded
 
+        syncSharedPollConfig()
+        registerSleepWakeObservers()
+
         if demoMode {
             populateRichSampleData(preserveLiveIfPresent: false)
+        } else if !startPolling {
+            // Headless synchronous render mode (e.g. SnapshotRenderer without demoMode)
+            let snap = telemetryProvider.readSnapshot()
+            if Self.snapshotHasLiveHardware(snap) {
+                self.snapshot = snap
+                self.powerRails = telemetryProvider.readPowerRails()
+                self.connectedDevices = telemetryProvider.readConnectedDevices()
+                self.sleepForensics = telemetryProvider.readSleepForensics()
+                self.currentCharger = telemetryProvider.currentChargerFingerprint(snapshot: snap)
+                self.savedChargers = telemetryProvider.allSavedChargers()
+                self.dailySummaries = longevityStore.dailySummaries(days: 30)
+                self.calibrationRecords = longevityStore.calibrationRecords()
+                self.longevityReport = longevityAnalyzer.analyze(
+                    snapshot: snap,
+                    samples: longevityStore.recentSamples(hours: 24),
+                    dailies: self.dailySummaries,
+                    calibrations: self.calibrationRecords
+                )
+            } else {
+                populateRichSampleData(preserveLiveIfPresent: true)
+                self.isUsingSampleFallback = true
+            }
         } else {
-            refreshNow(forceDeep: true)
+            // Ultra-lightweight menu-bar bootstrap off the main thread (0 subprocesses!)
+            dispatchPoll(forceDeep: false, bypassChangeGate: true)
         }
 
         if startPolling {
@@ -234,82 +794,317 @@ public final class BatteryBulletViewModel: ObservableObject {
     }
 
     deinit {
-        pollTask?.cancel()
+        worker.stopTimer()
         toastDismissTask?.cancel()
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
     }
 
-    // MARK: - Adaptive Polling (2s active / HUD visible, 10s idle; 30s devices/sleep)
+    // MARK: - Surface Visibility & Tab Lifecycle Hooks
+
+    public func setDashboardVisible(_ visible: Bool) {
+        let wasVisible = isDashboardVisible
+        if isDashboardVisible != visible {
+            isDashboardVisible = visible
+        }
+        recomputeUIActivityAndReschedule()
+
+        if visible && !wasVisible {
+            // Hydrate live oscilloscope from compact idle ring buffer before fresh tick arrives
+            if !idleSeriesBuffer.isEmpty && liveSeries.count < idleSeriesBuffer.count {
+                liveSeries = idleSeriesBuffer
+            }
+            dispatchPoll(forceDeep: false, tabTrigger: true, bypassChangeGate: true)
+        } else if !visible && wasVisible {
+            releaseTransientDashboardMemory()
+        }
+    }
+
+    public func setPopoverVisible(_ visible: Bool) {
+        let wasVisible = isPopoverVisible
+        if isPopoverVisible != visible {
+            isPopoverVisible = visible
+        }
+        recomputeUIActivityAndReschedule()
+
+        if visible && !wasVisible {
+            dispatchPoll(forceDeep: false, tabTrigger: true, bypassChangeGate: true)
+        }
+    }
+
+    public func setHUDVisible(_ visible: Bool) {
+        let wasVisible = isHUDVisible
+        if isHUDVisible != visible {
+            isHUDVisible = visible
+        }
+        recomputeUIActivityAndReschedule()
+
+        if visible && !wasVisible {
+            dispatchPoll(forceDeep: false, tabTrigger: true, bypassChangeGate: true)
+        }
+    }
+
+    public func setActiveDashboardTab(_ tab: DashboardTab) {
+        if selectedTab != tab {
+            selectedTab = tab
+        } else if isDashboardVisible {
+            triggerTabScopedRefresh()
+        }
+    }
+
+    private func triggerTabScopedRefresh() {
+        guard !isDemoMode else { return }
+        dispatchPoll(forceDeep: false, tabTrigger: true, bypassChangeGate: true)
+    }
+
+    private func recomputeUIActivityAndReschedule() {
+        let active = isPopoverVisible || isDashboardVisible || isHUDVisible
+        if isUIActive != active {
+            isUIActive = active
+        }
+        syncSharedPollConfig()
+        if isPollingStarted {
+            schedulePollTimer(forceReset: false)
+        }
+    }
+
+    /// Releases transient Dashboard-only arrays when the Dashboard window closes so RSS returns to ~18-25 MB.
+    private func releaseTransientDashboardMemory() {
+        if !topEnergyApps.isEmpty {
+            topEnergyApps = []
+        }
+        if liveSeries.count > 30 {
+            let tail = Array(liveSeries.suffix(30))
+            idleSeriesBuffer = tail
+            liveSeries = tail
+        } else if !liveSeries.isEmpty {
+            idleSeriesBuffer = liveSeries
+        }
+        if !sleepForensics.sessions.isEmpty || !sleepForensics.activeAssertions.isEmpty {
+            sleepForensics = SleepForensicsReport()
+        }
+        if !dailySummaries.isEmpty {
+            dailySummaries = []
+        }
+        if !resistanceSamples.isEmpty {
+            resistanceSamples = []
+        }
+        if !isPopoverVisible && !connectedDevices.isEmpty {
+            connectedDevices = []
+        }
+
+        // Reset tab-scoped timestamps so next Dashboard open refreshes fresh data immediately
+        worker.resetDashboardTabTimers()
+    }
+
+    // MARK: - Sleep / Wake Pause
+
+    private func registerSleepWakeObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        sleepObserver = nc.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSystemSleeping = true
+                self.syncSharedPollConfig()
+                self.pausePollTimer()
+            }
+        }
+
+        wakeObserver = nc.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSystemSleeping = false
+                self.syncSharedPollConfig()
+                if self.isPollingStarted {
+                    self.schedulePollTimer(forceReset: true)
+                    self.dispatchPoll(forceDeep: false, tabTrigger: false, bypassChangeGate: true, delay: 0.5)
+                }
+            }
+        }
+    }
+
+    // MARK: - Visibility-Driven Adaptive DispatchSourceTimer (2.5s active, 10s AC / 15s Battery idle)
 
     public func startAdaptivePolling() {
-        pollTask?.cancel()
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                let fastPoll = self.isUIActive || self.isHUDVisible
-                let intervalNs: UInt64 = fastPoll ? 2_000_000_000 : 10_000_000_000
-                try? await Task.sleep(nanoseconds: intervalNs)
-                if Task.isCancelled { break }
-                self.refreshNow(forceDeep: false)
-            }
+        isPollingStarted = true
+        schedulePollTimer(forceReset: true)
+    }
+
+    private func pausePollTimer() {
+        worker.stopTimer()
+    }
+
+    private func desiredPollSchedule() -> (interval: TimeInterval, leeway: DispatchTimeInterval) {
+        if isPopoverVisible || isDashboardVisible || isHUDVisible {
+            return (2.5, .milliseconds(300))
+        }
+        if !snapshot.isExternalConnected {
+            return (15.0, .seconds(2))
+        }
+        return (10.0, .seconds(2))
+    }
+
+    private func schedulePollTimer(forceReset: Bool) {
+        guard !isSystemSleeping else {
+            pausePollTimer()
+            return
+        }
+
+        let (targetInterval, leeway) = desiredPollSchedule()
+        worker.scheduleTimer(interval: targetInterval, leeway: leeway, forceReset: forceReset) { [weak self] in
+            self?.worker.runPoll(
+                forceDeep: false,
+                tabTrigger: false,
+                bypassChangeGate: false,
+                onDemoTick: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.advanceDemoTelemetry()
+                    }
+                },
+                onResult: { [weak self] result in
+                    Task { @MainActor [weak self] in
+                        self?.applyBackgroundPollResult(result)
+                    }
+                }
+            )
         }
     }
 
     public func refreshNow(forceDeep: Bool = true) {
-        let now = Date()
-        let shouldDeep = forceDeep || now.timeIntervalSince(lastDeepRefreshAt) >= 10.0
-        let shouldSlowHW = forceDeep || now.timeIntervalSince(lastSlowHardwareRefreshAt) >= 30.0
-
         if isDemoMode {
             advanceDemoTelemetry()
             return
         }
+        syncSharedPollConfig()
+        dispatchPoll(forceDeep: forceDeep, tabTrigger: forceDeep, bypassChangeGate: true)
+    }
 
-        // 1. Read live hardware snapshot + Apple Silicon power rails (2s when UI/HUD visible)
-        let liveSnap = telemetryProvider.readSnapshot()
-        let liveCaps = telemetryProvider.detectCapabilities()
-        let hasRealHardware = Self.snapshotHasLiveHardware(liveSnap)
-
-        if hasRealHardware {
-            var enrichedSnap = liveSnap
-            if enrichedSnap.smcCapabilities.detectedSMCKeys.isEmpty && !liveCaps.detectedSMCKeys.isEmpty {
-                enrichedSnap.smcCapabilities = liveCaps
+    private func dispatchPoll(
+        forceDeep: Bool,
+        tabTrigger: Bool = false,
+        bypassChangeGate: Bool = false,
+        delay: TimeInterval = 0
+    ) {
+        syncSharedPollConfig()
+        worker.dispatchPoll(
+            forceDeep: forceDeep,
+            tabTrigger: tabTrigger,
+            bypassChangeGate: bypassChangeGate,
+            delay: delay,
+            onDemoTick: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.advanceDemoTelemetry()
+                }
+            },
+            onResult: { [weak self] result in
+                Task { @MainActor [weak self] in
+                    self?.applyBackgroundPollResult(result)
+                }
             }
-            self.snapshot = enrichedSnap
-            self.isUsingSampleFallback = false
-            appendLivePoint(from: enrichedSnap)
-            longevityStore.record(snapshot: enrichedSnap)
-            routineTrainer.observe(snapshot: enrichedSnap)
+        )
+    }
 
-            if isUIActive || isHUDVisible || forceDeep {
-                self.powerRails = telemetryProvider.readPowerRails()
+    private func syncSharedPollConfig() {
+        let popover = isPopoverVisible
+        let dashboard = isDashboardVisible
+        let hud = isHUDVisible
+        let tab = selectedTab
+        let style = menuBarStyle
+        let autoSwitch = autoSwitchProfiles
+        let notifPrefs = notificationPrefs
+        let pol = policy
+        let cal = calibration
+        let fan = fanControl
+        let lpm = lowPowerPolicy
+        let profs = profiles
+        let demo = isDemoMode
+        let sleeping = isSystemSleeping
+
+        worker.updateConfig { cfg in
+            cfg.isPopoverVisible = popover
+            cfg.isDashboardVisible = dashboard
+            cfg.isHUDVisible = hud
+            cfg.selectedTab = tab
+            cfg.menuBarStyle = style
+            cfg.autoSwitchProfiles = autoSwitch
+            cfg.notificationPrefs = notifPrefs
+            cfg.policy = pol
+            cfg.calibration = cal
+            cfg.fanControl = fan
+            cfg.lowPowerPolicy = lpm
+            cfg.profiles = profs
+            cfg.isDemoMode = demo
+            cfg.isSystemSleeping = sleeping
+        }
+    }
+
+    // MARK: - Equatable Change-Gated UI Application on @MainActor
+
+    private func applyBackgroundPollResult(_ res: BackgroundPollResult) {
+        if res.hasRealHardware {
+            if !Self.snapshotsVisuallyEqual(self.snapshot, res.snapshot) {
+                self.snapshot = res.snapshot
             }
+            if self.isUsingSampleFallback {
+                self.isUsingSampleFallback = false
+            }
+            appendLivePoint(from: res.snapshot)
         } else {
             if !isUsingSampleFallback {
                 populateRichSampleData(preserveLiveIfPresent: true)
                 isUsingSampleFallback = true
-            } else {
+            } else if isUIActive {
                 advanceDemoTelemetry()
             }
         }
 
-        // 2. Query privileged daemon (or macOS 27 local native fallback) via IPC
-        isDaemonInstalled = DaemonInstaller.isInstalled()
-        let reachable = ipcClient.isDaemonReachable()
-        isDaemonReachable = reachable
-        activeSocketPath = ipcClient.activeSocketPath
+        if let installed = res.daemonInstalled, self.isDaemonInstalled != installed {
+            self.isDaemonInstalled = installed
+        }
+        if self.isDaemonReachable != res.daemonReachable {
+            self.isDaemonReachable = res.daemonReachable
+        }
+        if self.activeSocketPath != res.activeSocketPath {
+            self.activeSocketPath = res.activeSocketPath
+        }
 
-        let statusResp = ipcClient.send(.getStatus, timeout: 1.5)
-        if statusResp.ok, let status = statusResp.status {
-            self.daemonStatus = status
-            self.policy = status.activePolicy
-            self.calibration = status.calibration
-            self.fanControl = status.fanControl
-            self.fanOverrideActive = status.fanOverrideActive
-            self.lowPowerPolicy = status.lowPowerPolicy
-            self.lowPowerModeActive = status.lowPowerModeActive
+        if let status = res.daemonStatus {
+            if !Self.daemonStatusesVisuallyEqual(self.daemonStatus, status) {
+                self.daemonStatus = status
+            }
+            if self.policy != status.activePolicy {
+                self.policy = status.activePolicy
+            }
+            if self.calibration != status.calibration {
+                self.calibration = status.calibration
+            }
+            if self.fanControl != status.fanControl {
+                self.fanControl = status.fanControl
+            }
+            if self.fanOverrideActive != status.fanOverrideActive {
+                self.fanOverrideActive = status.fanOverrideActive
+            }
+            if self.lowPowerPolicy != status.lowPowerPolicy {
+                self.lowPowerPolicy = status.lowPowerPolicy
+            }
+            if self.lowPowerModeActive != status.lowPowerModeActive {
+                self.lowPowerModeActive = status.lowPowerModeActive
+            }
         } else {
             var localStatus = daemonStatus
-            localStatus.isConnectedToHardware = hasRealHardware
+            localStatus.isConnectedToHardware = res.hasRealHardware
             localStatus.smcCapabilities = snapshot.smcCapabilities
             localStatus.activePolicy = policy
             localStatus.calibration = calibration
@@ -317,126 +1112,141 @@ public final class BatteryBulletViewModel: ObservableObject {
             localStatus.latestTelemetry = snapshot
             localStatus.fanControl = fanControl
             localStatus.lowPowerPolicy = lowPowerPolicy
-            self.daemonStatus = localStatus
+            if !Self.daemonStatusesVisuallyEqual(self.daemonStatus, localStatus) {
+                self.daemonStatus = localStatus
+            }
         }
 
-        // 3. Throttled slow hardware queries (Bluetooth/HID devices & pmset Sleep Forensics every 30s)
-        if shouldSlowHW && hasRealHardware {
-            lastSlowHardwareRefreshAt = now
-            self.connectedDevices = telemetryProvider.readConnectedDevices()
-            self.sleepForensics = telemetryProvider.readSleepForensics()
+        if let rails = res.powerRails, !Self.powerRailsVisuallyEqual(self.powerRails, rails) {
+            self.powerRails = rails
+        }
+        if let apps = res.topEnergyApps {
+            if !apps.isEmpty {
+                if self.topEnergyApps != apps { self.topEnergyApps = apps }
+            } else if !res.hasRealHardware && self.topEnergyApps.isEmpty {
+                self.topEnergyApps = Self.sampleEnergyApps()
+            }
+        }
+        if let sf = res.sleepForensics, !Self.sleepForensicsVisuallyEqual(self.sleepForensics, sf) {
+            self.sleepForensics = sf
+        }
+        if let devs = res.connectedDevices, self.connectedDevices != devs {
+            self.connectedDevices = devs
+        }
+        if let conflicts = res.conflicts, self.conflicts != conflicts {
+            self.conflicts = conflicts
+        }
+        if let curCharger = res.currentCharger, self.currentCharger != curCharger {
+            self.currentCharger = curCharger
+        } else if res.hasRealHardware && !res.snapshot.isExternalConnected && self.currentCharger != nil {
+            self.currentCharger = nil
+        }
+        if let saved = res.savedChargers, self.savedChargers != saved {
+            self.savedChargers = saved
+        }
+        if let ssidWrap = res.currentWiFiSSID, self.currentWiFiSSID != ssidWrap {
+            self.currentWiFiSSID = ssidWrap
+        }
+        if let reloadedProfiles = res.reloadedProfiles, self.profiles != reloadedProfiles {
+            self.profiles = reloadedProfiles
+        }
+        if let decision = res.autoSwitchDecision {
+            if self.activeAutomationMatch != decision.match {
+                self.activeAutomationMatch = decision.match
+            }
+            if self.manualOverridePinned != decision.isManualOverridePinned {
+                self.manualOverridePinned = decision.isManualOverridePinned
+            }
+            if decision.shouldApply, let newPolicy = decision.appliedPolicy, let matched = decision.match {
+                self.policy = newPolicy
+                executeDaemonCommand(.setPolicy(newPolicy), label: "Auto-switched → \(matched.profile.name)")
+            }
+        }
+        if let slots = res.routineSlots, self.routineSlots != slots {
+            self.routineSlots = slots
+        }
+        if let pred = res.routinePrediction, self.routinePrediction != pred {
+            self.routinePrediction = pred
+        }
+        if let rSamples = res.resistanceSamples, self.resistanceSamples != rSamples {
+            self.resistanceSamples = rSamples
+        }
+        if let rInterp = res.resistanceInterpretation, self.resistanceInterpretation != rInterp {
+            self.resistanceInterpretation = rInterp
+        }
+        if let dailies = res.dailySummaries, self.dailySummaries != dailies {
+            self.dailySummaries = dailies
+        }
+        if let cals = res.calibrationRecords, self.calibrationRecords != cals {
+            self.calibrationRecords = cals
+        }
+        if let report = res.longevityReport, self.longevityReport != report {
+            self.longevityReport = report
         }
 
-        // 4. Deep periodic refresh (energy hogs, conflicts, chargers, auto-switch, routine, longevity, notifications)
-        if shouldDeep {
-            lastDeepRefreshAt = now
-            refreshDeepAnalytics(hasRealHardware: hasRealHardware)
+        // Reschedule idle timer if AC <-> Battery changed while hidden (10s AC <-> 15s Battery)
+        if res.didPowerSourceChange && !isUIActive && isPollingStarted {
+            schedulePollTimer(forceReset: false)
         }
+        syncSharedPollConfig()
     }
 
-    private func refreshDeepAnalytics(hasRealHardware: Bool) {
-        let remainingWh = Double(snapshot.capacity.currentCapacityMah) * snapshot.powerFlow.batteryVoltageVolts / 1000.0
-        let liveApps = telemetryProvider.sampleTopEnergyApps(
-            limit: 8,
-            totalSystemWatts: max(4.0, snapshot.powerFlow.systemLoadWatts),
-            batteryRemainingWh: max(5.0, remainingWh)
-        )
-        if !liveApps.isEmpty {
-            self.topEnergyApps = liveApps
-        } else if !hasRealHardware && self.topEnergyApps.isEmpty {
-            self.topEnergyApps = Self.sampleEnergyApps()
-        }
+    // MARK: - Visual Equality Comparators (Prevent Spurious SwiftUI View Re-Diffs)
 
-        let detectedConflicts = telemetryProvider.detectConflicts()
-        if !detectedConflicts.isEmpty || hasRealHardware {
-            self.conflicts = detectedConflicts
-        }
+    private static func snapshotsVisuallyEqual(_ a: BatteryTelemetrySnapshot, _ b: BatteryTelemetrySnapshot) -> Bool {
+        a.stateOfCharge == b.stateOfCharge &&
+        Int((a.exactStateOfCharge * 10.0).rounded()) == Int((b.exactStateOfCharge * 10.0).rounded()) &&
+        a.isExternalConnected == b.isExternalConnected &&
+        a.isCharging == b.isCharging &&
+        a.isFullyCharged == b.isFullyCharged &&
+        a.timeRemainingMinutes == b.timeRemainingMinutes &&
+        a.timeToFullMinutes == b.timeToFullMinutes &&
+        a.capacity == b.capacity &&
+        a.cells == b.cells &&
+        Int((a.thermals.batteryTempC * 10.0).rounded()) == Int((b.thermals.batteryTempC * 10.0).rounded()) &&
+        Int((a.powerFlow.wallInputWatts * 20.0).rounded()) == Int((b.powerFlow.wallInputWatts * 20.0).rounded()) &&
+        Int((a.powerFlow.systemLoadWatts * 20.0).rounded()) == Int((b.powerFlow.systemLoadWatts * 20.0).rounded()) &&
+        Int((a.powerFlow.batteryPowerWatts * 20.0).rounded()) == Int((b.powerFlow.batteryPowerWatts * 20.0).rounded()) &&
+        Int((a.powerFlow.inputVoltageVolts * 20.0).rounded()) == Int((b.powerFlow.inputVoltageVolts * 20.0).rounded()) &&
+        Int((a.powerFlow.batteryVoltageVolts * 100.0).rounded()) == Int((b.powerFlow.batteryVoltageVolts * 100.0).rounded()) &&
+        a.adapter == b.adapter &&
+        a.charger == b.charger &&
+        Int((a.fan.rpmActual / 25.0).rounded()) == Int((b.fan.rpmActual / 25.0).rounded()) &&
+        a.smcCapabilities == b.smcCapabilities
+    }
 
-        // Charger fingerprint & saved bricks
-        if hasRealHardware {
-            self.currentCharger = telemetryProvider.currentChargerFingerprint(snapshot: snapshot)
-            self.savedChargers = telemetryProvider.allSavedChargers()
-        }
+    private static func powerRailsVisuallyEqual(_ a: PowerRailBreakdown, _ b: PowerRailBreakdown) -> Bool {
+        a.source == b.source &&
+        Int((a.cpuWatts * 20.0).rounded()) == Int((b.cpuWatts * 20.0).rounded()) &&
+        Int((a.gpuWatts * 20.0).rounded()) == Int((b.gpuWatts * 20.0).rounded()) &&
+        Int((a.aneWatts * 20.0).rounded()) == Int((b.aneWatts * 20.0).rounded()) &&
+        Int((a.dramWatts * 20.0).rounded()) == Int((b.dramWatts * 20.0).rounded()) &&
+        Int((a.otherWatts * 20.0).rounded()) == Int((b.otherWatts * 20.0).rounded()) &&
+        Int((a.totalWatts * 20.0).rounded()) == Int((b.totalWatts * 20.0).rounded())
+    }
 
-        // Automation profiles & True Auto-Switching evaluation
-        let ssid = automationEngine.currentWiFiSSID()
-        self.currentWiFiSSID = ssid
-        let loadedProfiles = automationEngine.loadProfiles()
-        if !loadedProfiles.isEmpty {
-            self.profiles = loadedProfiles
-        } else if self.profiles.isEmpty {
-            self.profiles = Self.fallbackDefaultProfiles()
-        }
+    private static func daemonStatusesVisuallyEqual(_ a: DaemonStatus, _ b: DaemonStatus) -> Bool {
+        a.daemonVersion == b.daemonVersion &&
+        a.isRunningAsRoot == b.isRunningAsRoot &&
+        a.isConnectedToHardware == b.isConnectedToHardware &&
+        a.controlState == b.controlState &&
+        a.activePolicy == b.activePolicy &&
+        a.calibration == b.calibration &&
+        a.lastHardwareAction == b.lastHardwareAction &&
+        a.lastError == b.lastError &&
+        a.smcCapabilities == b.smcCapabilities &&
+        a.fanControl == b.fanControl &&
+        a.fanOverrideActive == b.fanOverrideActive &&
+        a.lowPowerPolicy == b.lowPowerPolicy &&
+        a.lowPowerModeActive == b.lowPowerModeActive
+    }
 
-        let decision = autoSwitchCoordinator.evaluateSwitch(
-            engine: automationEngine,
-            profiles: self.profiles,
-            snapshot: self.snapshot,
-            currentPolicy: self.policy,
-            charger: self.currentCharger,
-            now: Date()
-        )
-        self.activeAutomationMatch = decision.match
-        self.manualOverridePinned = decision.isManualOverridePinned
-
-        if decision.shouldApply, let newPolicy = decision.appliedPolicy, let matched = decision.match {
-            self.policy = newPolicy
-            executeDaemonCommand(.setPolicy(newPolicy), label: "Auto-switched → \(matched.profile.name)")
-        }
-
-        // Routine Trainer & Internal Resistance (mΩ)
-        let recent = longevityStore.recentSamples(hours: 24)
-        if hasRealHardware {
-            routineTrainer.observe(samples: recent)
-            self.routineSlots = routineTrainer.routineSlots()
-            self.routinePrediction = routineTrainer.predict(now: Date())
-            self.resistanceSamples = routineTrainer.resistanceSamples(limit: 40)
-            self.resistanceInterpretation = routineTrainer.resistanceHealthInterpretation()
-        }
-
-        // Longevity analytics
-        let dailies = longevityStore.dailySummaries(days: 30)
-        let calRecords = longevityStore.calibrationRecords()
-
-        if !dailies.isEmpty {
-            self.dailySummaries = dailies
-            self.calibrationRecords = calRecords
-            self.longevityReport = longevityAnalyzer.analyze(
-                snapshot: snapshot,
-                samples: recent,
-                dailies: dailies,
-                calibrations: calRecords
-            )
-        } else {
-            let analyzed = longevityAnalyzer.analyze(
-                snapshot: snapshot,
-                samples: recent,
-                dailies: dailies,
-                calibrations: calRecords
-            )
-            self.longevityReport = analyzed.recommendations.isEmpty
-                ? Self.synthesizedLongevityReport(for: snapshot)
-                : analyzed
-            if self.dailySummaries.isEmpty {
-                self.dailySummaries = Self.synthesizedDailySummaries(for: snapshot)
-            }
-            if !calRecords.isEmpty {
-                self.calibrationRecords = calRecords
-            }
-        }
-
-        // Smart Native Notifications (rate-limited, safe outside .app bundle)
-        if hasRealHardware && notificationPrefs.enabled {
-            SmartNotificationManager.shared.evaluate(
-                snapshot: snapshot,
-                hogs: topEnergyApps,
-                devices: connectedDevices,
-                prefs: notificationPrefs,
-                controlState: effectiveControlState,
-                matchedProfile: activeAutomationMatch?.profile,
-                charger: currentCharger
-            )
-        }
+    private static func sleepForensicsVisuallyEqual(_ a: SleepForensicsReport, _ b: SleepForensicsReport) -> Bool {
+        a.totalDarkWakes24h == b.totalDarkWakes24h &&
+        a.totalPercentLostAsleep24h == b.totalPercentLostAsleep24h &&
+        a.topWakeReason == b.topWakeReason &&
+        a.sessions == b.sessions &&
+        a.activeAssertions == b.activeAssertions
     }
 
     // MARK: - Computed Display Status
@@ -449,6 +1259,14 @@ public final class BatteryBulletViewModel: ObservableObject {
     }
 
     private func inferredControlState() -> DaemonControlState {
+        Self.inferredControlState(snapshot: snapshot, policy: policy, calibration: calibration)
+    }
+
+    nonisolated fileprivate static func inferredControlState(
+        snapshot: BatteryTelemetrySnapshot,
+        policy: ChargePolicy,
+        calibration: CalibrationState
+    ) -> DaemonControlState {
         if calibration.isRunning { return .calibrating }
         if policy.activeDischargeEnabled { return .discharging }
         if policy.manualChargePaused { return .manualPaused }
@@ -508,10 +1326,10 @@ public final class BatteryBulletViewModel: ObservableObject {
                 toggleFloatingHUD()
             case .showHUD:
                 FloatingHUDController.shared.show(viewModel: self)
-                isHUDVisible = true
+                setHUDVisible(true)
             case .hideHUD:
                 FloatingHUDController.shared.hide()
-                isHUDVisible = false
+                setHUDVisible(false)
             case .openDashboard:
                 onOpenDashboardRequested?()
             }
@@ -528,6 +1346,7 @@ public final class BatteryBulletViewModel: ObservableObject {
             autoSwitchCoordinator.pinManualOverride()
             manualOverridePinned = true
         }
+        syncSharedPollConfig()
         executeDaemonCommand(.setLimit(clamped), label: "Charge limit → \(clamped)%")
     }
 
@@ -539,6 +1358,7 @@ public final class BatteryBulletViewModel: ObservableObject {
         autoSwitchProfiles = enabled
         autoSwitchCoordinator.isEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: Self.autoSwitchKey)
+        syncSharedPollConfig()
         if enabled && !manualOverridePinned {
             refreshNow(forceDeep: true)
         }
@@ -558,6 +1378,7 @@ public final class BatteryBulletViewModel: ObservableObject {
     public func setSailing(enabled: Bool, dropPercent: Int) {
         let clampedDrop = min(30, max(1, dropPercent))
         policy.sailing = SailingConfig(enabled: enabled, dropPercent: clampedDrop)
+        syncSharedPollConfig()
         executeDaemonCommand(
             .setSailing(enabled: enabled, dropPercent: clampedDrop),
             label: enabled ? "Sailing band \(policy.sailingFloorPercent)%–\(policy.chargeLimit)%" : "Sailing disabled"
@@ -567,6 +1388,7 @@ public final class BatteryBulletViewModel: ObservableObject {
     public func setHeatProtection(enabled: Bool, maxTempC: Double, resumeTempC: Double) {
         let safeResume = min(maxTempC - 1.0, resumeTempC)
         policy.heatProtection = HeatProtectionConfig(enabled: enabled, maxTempC: maxTempC, resumeTempC: safeResume)
+        syncSharedPollConfig()
         executeDaemonCommand(
             .setHeatProtection(enabled: enabled, maxTempC: maxTempC, resumeTempC: safeResume),
             label: enabled ? "Heat Guard ≤ \(Int(maxTempC))°C" : "Heat Guard paused"
@@ -575,6 +1397,7 @@ public final class BatteryBulletViewModel: ObservableObject {
 
     public func setFanControl(_ config: CoolChargeFanConfig) {
         fanControl = config
+        syncSharedPollConfig()
         executeDaemonCommand(
             .setFanControl(config),
             label: config.enabled ? "Cool-Charge Fan → \(config.targetRPM) RPM @ \(Int(config.triggerTempC))°C" : "Cool-Charge Fan automatic"
@@ -583,6 +1406,7 @@ public final class BatteryBulletViewModel: ObservableObject {
 
     public func setLowPowerPolicy(_ newPolicy: LowPowerModePolicy) {
         lowPowerPolicy = newPolicy
+        syncSharedPollConfig()
         executeDaemonCommand(
             .setLowPowerPolicy(newPolicy),
             label: newPolicy.autoEnableOnBattery
@@ -634,7 +1458,7 @@ public final class BatteryBulletViewModel: ObservableObject {
 
     public func toggleFloatingHUD() {
         let visible = FloatingHUDController.shared.toggle(viewModel: self)
-        isHUDVisible = visible
+        setHUDVisible(visible)
     }
 
     public func setHUDHotkeyEnabled(_ enabled: Bool) {
@@ -677,6 +1501,7 @@ public final class BatteryBulletViewModel: ObservableObject {
         var next = notificationPrefs
         update(&next)
         notificationPrefs = next
+        syncSharedPollConfig()
         if let encoded = try? JSONEncoder().encode(next) {
             UserDefaults.standard.set(encoded, forKey: Self.notificationPrefsKey)
         }
@@ -698,6 +1523,7 @@ public final class BatteryBulletViewModel: ObservableObject {
             policy.activeDischargeEnabled = false
             policy.manualChargePaused = false
         }
+        syncSharedPollConfig()
         executeDaemonCommand(enable ? .startTopUp : .cancelTopUp, label: enable ? "Top-Up to 100% active" : "Top-Up cancelled")
     }
 
@@ -709,6 +1535,7 @@ public final class BatteryBulletViewModel: ObservableObject {
         if enable {
             policy.topUpActive = false
         }
+        syncSharedPollConfig()
         executeDaemonCommand(
             enable ? .startDischarge(targetPercent: safeTarget) : .stopDischarge,
             label: enable ? "Discharging to \(safeTarget)%" : "Active discharge stopped"
@@ -718,6 +1545,7 @@ public final class BatteryBulletViewModel: ObservableObject {
     public func setDischargeTarget(_ target: Int) {
         let safeTarget = min(95, max(15, target))
         policy.dischargeTargetPercent = safeTarget
+        syncSharedPollConfig()
         if policy.activeDischargeEnabled {
             executeDaemonCommand(.startDischarge(targetPercent: safeTarget), label: "Discharge target → \(safeTarget)%")
         }
@@ -727,11 +1555,13 @@ public final class BatteryBulletViewModel: ObservableObject {
         let next = !policy.manualChargePaused
         policy.manualChargePaused = next
         if next { policy.topUpActive = false }
+        syncSharedPollConfig()
         executeDaemonCommand(.setManualPause(next), label: next ? "Charging paused" : "Charging resumed")
     }
 
     public func setMagSafeLED(_ mode: MagSafeLEDMode) {
         policy.magSafeLED = mode
+        syncSharedPollConfig()
         executeDaemonCommand(.setMagSafeLED(mode), label: "MagSafe LED → \(mode.displayName)")
     }
 
@@ -754,6 +1584,7 @@ public final class BatteryBulletViewModel: ObservableObject {
             progressPercent: 8,
             statusMessage: "Step 1/6 — Charging pack to 100% saturation"
         )
+        syncSharedPollConfig()
         executeDaemonCommand(
             .startCalibration(lowTargetPercent: safeLow, holdMinutesAtFull: holdMinutes, restMinutesAtLow: restMinutes),
             label: "Guided calibration started"
@@ -764,11 +1595,13 @@ public final class BatteryBulletViewModel: ObservableObject {
         calibration.phase = .cancelled
         calibration.progressPercent = 0
         calibration.statusMessage = "Calibration cancelled · normal policy restored"
+        syncSharedPollConfig()
         executeDaemonCommand(.cancelCalibration, label: "Calibration cancelled")
     }
 
     public func updateSleepPolicy(_ update: (inout SleepPolicyConfig) -> Void) {
         update(&policy.sleepPolicy)
+        syncSharedPollConfig()
         executeDaemonCommand(.setPolicy(policy), label: "Sleep & clamshell policy saved")
     }
 
@@ -778,6 +1611,7 @@ public final class BatteryBulletViewModel: ObservableObject {
         lowPowerPolicy = LowPowerModePolicy()
         autoSwitchCoordinator.unpinManualOverride()
         manualOverridePinned = false
+        syncSharedPollConfig()
         executeDaemonCommand(.restoreDefaults, label: "Restored factory charging defaults")
     }
 
@@ -790,15 +1624,18 @@ public final class BatteryBulletViewModel: ObservableObject {
         let response = ipcClient.send(command, timeout: 2.0)
         if response.ok {
             if let status = response.status {
-                self.daemonStatus = status
-                self.policy = status.activePolicy
-                self.calibration = status.calibration
-                self.fanControl = status.fanControl
-                self.fanOverrideActive = status.fanOverrideActive
-                self.lowPowerPolicy = status.lowPowerPolicy
-                self.lowPowerModeActive = status.lowPowerModeActive
+                if !Self.daemonStatusesVisuallyEqual(self.daemonStatus, status) {
+                    self.daemonStatus = status
+                }
+                if self.policy != status.activePolicy { self.policy = status.activePolicy }
+                if self.calibration != status.calibration { self.calibration = status.calibration }
+                if self.fanControl != status.fanControl { self.fanControl = status.fanControl }
+                if self.fanOverrideActive != status.fanOverrideActive { self.fanOverrideActive = status.fanOverrideActive }
+                if self.lowPowerPolicy != status.lowPowerPolicy { self.lowPowerPolicy = status.lowPowerPolicy }
+                if self.lowPowerModeActive != status.lowPowerModeActive { self.lowPowerModeActive = status.lowPowerModeActive }
             }
-            self.isDaemonReachable = ipcClient.isDaemonReachable()
+            let reachable = ipcClient.isDaemonReachable()
+            if self.isDaemonReachable != reachable { self.isDaemonReachable = reachable }
             let answeredLocally = response.status?.isRunningAsRoot == false
             showToast(answeredLocally && !response.message.isEmpty ? response.message : label, isError: false)
         } else if let status = response.status {
@@ -814,6 +1651,7 @@ public final class BatteryBulletViewModel: ObservableObject {
                 : "\(label) saved locally — install privileged daemon to enforce SMC"
             showToast(msg, isError: true, showsInstallAction: !isDaemonInstalled)
         }
+        syncSharedPollConfig()
     }
 
     // MARK: - Daemon Installation
@@ -900,6 +1738,7 @@ public final class BatteryBulletViewModel: ObservableObject {
             charger: currentCharger,
             now: Date()
         )
+        syncSharedPollConfig()
         showToast("Saved profile \"\(profile.name)\"")
     }
 
@@ -912,6 +1751,7 @@ public final class BatteryBulletViewModel: ObservableObject {
             charger: currentCharger,
             now: Date()
         )
+        syncSharedPollConfig()
         showToast("Removed profile \"\(profile.name)\"")
     }
 
@@ -931,6 +1771,7 @@ public final class BatteryBulletViewModel: ObservableObject {
             autoSwitchCoordinator.unpinManualOverride()
             manualOverridePinned = false
         }
+        syncSharedPollConfig()
         executeDaemonCommand(.setPolicy(policy), label: "Applied profile \"\(profile.name)\"")
     }
 
@@ -1025,13 +1866,23 @@ public final class BatteryBulletViewModel: ObservableObject {
             batteryWatts: snap.powerFlow.batteryPowerWatts,
             tempC: snap.thermals.batteryTempC
         )
-        liveSeries.append(pt)
-        if liveSeries.count > 120 {
-            liveSeries.removeFirst(liveSeries.count - 120)
+
+        // Keep compact 30-pt buffer for instant chart seeding on Dashboard open
+        idleSeriesBuffer.append(pt)
+        if idleSeriesBuffer.count > 30 {
+            idleSeriesBuffer.removeFirst(idleSeriesBuffer.count - 30)
+        }
+
+        // Only publish `@Published liveSeries` mutations when Power Flow chart is actually visible
+        if isDashboardVisible && selectedTab == .power {
+            liveSeries.append(pt)
+            if liveSeries.count > 120 {
+                liveSeries.removeFirst(liveSeries.count - 120)
+            }
         }
     }
 
-    private static func snapshotHasLiveHardware(_ snap: BatteryTelemetrySnapshot) -> Bool {
+    nonisolated fileprivate static func snapshotHasLiveHardware(_ snap: BatteryTelemetrySnapshot) -> Bool {
         let hasPower = snap.powerFlow.wallInputWatts > 0.05 || snap.powerFlow.systemLoadWatts > 0.05 || abs(snap.powerFlow.batteryPowerWatts) > 0.05
         let hasCells = !snap.cells.cellMillivolts.isEmpty
         let hasSensors = !snap.thermals.sensorTempsC.isEmpty
@@ -1360,6 +2211,7 @@ public final class BatteryBulletViewModel: ObservableObject {
                 tempC: temp
             )
         }
+        self.idleSeriesBuffer = Array(self.liveSeries.suffix(30))
         self.sampleCounter = self.liveSeries.count
 
         self.topEnergyApps = Self.sampleEnergyApps()
@@ -1386,6 +2238,7 @@ public final class BatteryBulletViewModel: ObservableObject {
             )
         ]
         self.launchAtLoginEnabled = true
+        syncSharedPollConfig()
     }
 
     private func advanceDemoTelemetry() {
@@ -1497,7 +2350,7 @@ public final class BatteryBulletViewModel: ObservableObject {
         ]
     }
 
-    private static func synthesizedDailySummaries(for snap: BatteryTelemetrySnapshot) -> [DailyHealthSummary] {
+    nonisolated fileprivate static func synthesizedDailySummaries(for snap: BatteryTelemetrySnapshot) -> [DailyHealthSummary] {
         let now = Date()
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd"
@@ -1524,9 +2377,10 @@ public final class BatteryBulletViewModel: ObservableObject {
         }
     }
 
-    private static func synthesizedLongevityReport(for snap: BatteryTelemetrySnapshot) -> LongevityReport {
+    nonisolated fileprivate static func synthesizedLongevityReport(for snap: BatteryTelemetrySnapshot) -> LongevityReport {
         let imbalance = max(2, snap.cells.imbalanceMillivolts)
         let grade = imbalance <= 8 ? "EXCELLENT" : (imbalance <= 18 ? "GOOD" : "FAIR")
+        let tempText = String(format: "%.1f°C", snap.thermals.batteryTempC)
         return LongevityReport(
             longevityScore: 97,
             grade: "S",
@@ -1534,7 +2388,7 @@ public final class BatteryBulletViewModel: ObservableObject {
             recommendations: [
                 "80% charge cap with 5% sailing band avoids 4.2V cathode stress while staying ready for travel.",
                 "Pack cell balance Δ\(imbalance) mV and low pack DC resistance indicate tightly matched, healthy cells.",
-                "Battery temperature (\(BBFormat.tempC(snap.thermals.batteryTempC))) stays well below the 35°C aging threshold.",
+                "Battery temperature (\(tempText)) stays well below the 35°C aging threshold.",
                 "Adaptive Routine Trainer predicts 08:45 departure — schedule Just-in-Time pre-charge to avoid overnight 100% dwell."
             ],
             projection: CycleProjection(

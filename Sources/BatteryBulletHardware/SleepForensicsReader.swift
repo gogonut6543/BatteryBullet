@@ -9,7 +9,7 @@ public final class SleepForensicsReader: @unchecked Sendable {
     private var cachedReport: SleepForensicsReport?
     private var lastFetch: Date?
 
-    public init(cacheTTL: TimeInterval = 20.0) {
+    public init(cacheTTL: TimeInterval = 180.0) {
         self.cacheTTL = cacheTTL
     }
 
@@ -21,27 +21,29 @@ public final class SleepForensicsReader: @unchecked Sendable {
         }
         lock.unlock()
 
-        let now = Date()
-        let logText = Self.runPmset(["-g", "log"]) ?? ""
-        let assertionsText = Self.runPmset(["-g", "assertions"]) ?? ""
+        return autoreleasepool {
+            let now = Date()
+            let logText = Self.streamFilteredSleepLog(maxMatchingLines: 2000) ?? ""
+            let assertionsText = Self.runPmset(["-g", "assertions"]) ?? ""
 
-        let parsedLog = Self.parseSleepLog(logText, now: now, windowHours: 48.0)
-        let assertions = Self.parseAssertions(assertionsText)
+            let parsedLog = Self.parseSleepLog(logText, now: now, windowHours: 48.0)
+            let assertions = Self.parseAssertions(assertionsText)
 
-        let report = SleepForensicsReport(
-            sessions: parsedLog.sessions,
-            activeAssertions: assertions,
-            totalDarkWakes24h: parsedLog.totalDarkWakes24h,
-            totalPercentLostAsleep24h: parsedLog.totalPercentLostAsleep24h,
-            topWakeReason: parsedLog.topWakeReason,
-            generatedAt: now
-        )
+            let report = SleepForensicsReport(
+                sessions: parsedLog.sessions,
+                activeAssertions: assertions,
+                totalDarkWakes24h: parsedLog.totalDarkWakes24h,
+                totalPercentLostAsleep24h: parsedLog.totalPercentLostAsleep24h,
+                topWakeReason: parsedLog.topWakeReason,
+                generatedAt: now
+            )
 
-        lock.lock()
-        cachedReport = report
-        lastFetch = now
-        lock.unlock()
-        return report
+            lock.lock()
+            cachedReport = report
+            lastFetch = now
+            lock.unlock()
+            return report
+        }
     }
 
     // MARK: - Pure Parsers (100% Unit-Testable)
@@ -322,6 +324,83 @@ public final class SleepForensicsReader: @unchecked Sendable {
             }
         }
         return out
+    }
+
+    /// Streams `pmset -g log` in 32 KB chunks, keeping ONLY the trailing `maxMatchingLines`
+    /// Sleep/DarkWake/Wake lines in a bounded ring buffer so multi-week logs (10-40 MB) never spike heap.
+    private static func streamFilteredSleepLog(maxMatchingLines: Int) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        process.arguments = ["-g", "log"]
+        var env = ProcessInfo.processInfo.environment
+        env["LC_ALL"] = "C"
+        process.environment = env
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+
+        let handle = pipe.fileHandleForReading
+        let chunkSize = 32 * 1024
+        var remainder = Data()
+        var ring = [String]()
+        ring.reserveCapacity(min(maxMatchingLines, 512))
+
+        @inline(__always)
+        func consumeLineBytes(_ bytes: Data) {
+            guard bytes.count > 26 else { return }
+            guard let line = String(data: bytes, encoding: .utf8) else { return }
+            if line.contains("Entering Sleep state") || line.contains("DarkWake") || line.contains("Wake from") {
+                ring.append(line)
+                if ring.count > maxMatchingLines + 256 {
+                    ring.removeFirst(ring.count - maxMatchingLines)
+                }
+            }
+        }
+
+        let newlineByte: UInt8 = 0x0A
+        while true {
+            var eof = false
+            autoreleasepool {
+                let chunk = handle.readData(ofLength: chunkSize)
+                if chunk.isEmpty {
+                    eof = true
+                    return
+                }
+                remainder.append(chunk)
+                var searchStart = remainder.startIndex
+                while let nlIndex = remainder[searchStart...].firstIndex(of: newlineByte) {
+                    if nlIndex > searchStart {
+                        consumeLineBytes(remainder[searchStart..<nlIndex])
+                    }
+                    searchStart = remainder.index(after: nlIndex)
+                }
+                if searchStart > remainder.startIndex {
+                    remainder.removeSubrange(remainder.startIndex..<searchStart)
+                }
+                // Guard against pathological ultra-long non-newline lines
+                if remainder.count > 256 * 1024 {
+                    remainder.removeAll(keepingCapacity: false)
+                }
+            }
+            if eof { break }
+        }
+        if !remainder.isEmpty {
+            consumeLineBytes(remainder)
+        }
+
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        if ring.count > maxMatchingLines {
+            ring.removeFirst(ring.count - maxMatchingLines)
+        }
+        return ring.joined(separator: "\n")
     }
 
     private static func runPmset(_ args: [String]) -> String? {

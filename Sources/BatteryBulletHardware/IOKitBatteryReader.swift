@@ -87,6 +87,12 @@ public final class IOKitBatteryReader: @unchecked Sendable {
     public init() {}
 
     public func readBattery() -> IOKitBatteryReading? {
+        autoreleasepool {
+            readBatteryUncached()
+        }
+    }
+
+    private func readBatteryUncached() -> IOKitBatteryReading? {
         let iops = readIOPSPowerSource()
         guard let props = readAppleSmartBatteryProperties() else {
             return iops.map { fallbackReading(from: $0) }

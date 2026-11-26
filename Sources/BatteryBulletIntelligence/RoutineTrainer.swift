@@ -11,7 +11,31 @@ public final class RoutineTrainer: @unchecked Sendable {
     private let lock = NSLock()
 
     private let maxStoredSessions = 180
-    private let maxResistanceSamples = 2000
+    private let maxInMemoryResistanceSamples = 120
+    private let maxDiskResistanceSamples = 2000
+    private let compactResistanceEveryNWrites = 100
+
+    private let compactEncoder: JSONEncoder = {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        enc.outputFormatting = [.sortedKeys]
+        return enc
+    }()
+
+    private let prettyEncoder: JSONEncoder = {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return enc
+    }()
+
+    private let decoder: JSONDecoder = {
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        return dec
+    }()
+
+    private var resistanceWritesSinceCompact: Int = 0
 
     private struct UnplugSession: Codable, Equatable {
         let id: String
@@ -436,13 +460,16 @@ public final class RoutineTrainer: @unchecked Sendable {
 
         var list = cachedResistance ?? []
         list.append(sample)
-        if list.count > maxResistanceSamples {
-            list = Array(list.suffix(maxResistanceSamples))
-            cachedResistance = list
-            rewriteResistanceLocked(list)
-        } else {
-            cachedResistance = list
-            appendResistanceSampleLocked(sample)
+        if list.count > maxInMemoryResistanceSamples {
+            list = Array(list.suffix(maxInMemoryResistanceSamples))
+        }
+        cachedResistance = list
+        appendResistanceSampleLocked(sample)
+
+        resistanceWritesSinceCompact += 1
+        if resistanceWritesSinceCompact >= compactResistanceEveryNWrites {
+            compactResistanceDiskLocked()
+            resistanceWritesSinceCompact = 0
         }
     }
 
@@ -497,36 +524,25 @@ public final class RoutineTrainer: @unchecked Sendable {
 
     // MARK: - Disk Persistence
 
-    private static func makeEncoder(pretty: Bool) -> JSONEncoder {
-        let enc = JSONEncoder()
-        enc.dateEncodingStrategy = .iso8601
-        enc.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
-        return enc
-    }
-
-    private static func makeDecoder() -> JSONDecoder {
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        return dec
-    }
-
     private func ensureDirectoryExists() {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
     private func loadStateIfNeededLocked() {
         guard state == nil else { return }
-        if let data = try? Data(contentsOf: routineURL),
-           let decoded = try? Self.makeDecoder().decode(RoutineStorageState.self, from: data) {
-            state = decoded
-        } else {
-            state = RoutineStorageState()
+        autoreleasepool {
+            if let data = try? Data(contentsOf: routineURL),
+               let decoded = try? decoder.decode(RoutineStorageState.self, from: data) {
+                state = decoded
+            } else {
+                state = RoutineStorageState()
+            }
         }
     }
 
     private func persistStateLocked() {
         guard let current = state,
-              let data = try? Self.makeEncoder(pretty: true).encode(current) else {
+              let data = try? prettyEncoder.encode(current) else {
             return
         }
         try? data.write(to: routineURL, options: .atomic)
@@ -534,23 +550,32 @@ public final class RoutineTrainer: @unchecked Sendable {
 
     private func loadResistanceIfNeededLocked() {
         guard cachedResistance == nil else { return }
-        let dec = Self.makeDecoder()
+        autoreleasepool {
+            var loaded = readAllDiskResistanceLocked()
+            if loaded.count > maxInMemoryResistanceSamples {
+                loaded = Array(loaded.suffix(maxInMemoryResistanceSamples))
+            }
+            cachedResistance = loaded
+        }
+    }
+
+    private func readAllDiskResistanceLocked() -> [InternalResistanceSample] {
         var loaded: [InternalResistanceSample] = []
         if let data = try? Data(contentsOf: resistanceURL),
            let text = String(data: data, encoding: .utf8) {
             for line in text.split(whereSeparator: \.isNewline) where !line.isEmpty {
                 if let lineData = line.data(using: .utf8),
-                   let sample = try? dec.decode(InternalResistanceSample.self, from: lineData) {
+                   let sample = try? decoder.decode(InternalResistanceSample.self, from: lineData) {
                     loaded.append(sample)
                 }
             }
         }
         loaded.sort { $0.timestamp < $1.timestamp }
-        cachedResistance = loaded
+        return loaded
     }
 
     private func appendResistanceSampleLocked(_ sample: InternalResistanceSample) {
-        guard var data = try? Self.makeEncoder(pretty: false).encode(sample) else { return }
+        guard var data = try? compactEncoder.encode(sample) else { return }
         data.append(0x0A)
         if FileManager.default.fileExists(atPath: resistanceURL.path),
            let handle = try? FileHandle(forWritingTo: resistanceURL) {
@@ -566,11 +591,20 @@ public final class RoutineTrainer: @unchecked Sendable {
         }
     }
 
+    private func compactResistanceDiskLocked() {
+        autoreleasepool {
+            var all = readAllDiskResistanceLocked()
+            if all.count > maxDiskResistanceSamples {
+                all = Array(all.suffix(maxDiskResistanceSamples))
+                rewriteResistanceLocked(all)
+            }
+        }
+    }
+
     private func rewriteResistanceLocked(_ samples: [InternalResistanceSample]) {
-        let enc = Self.makeEncoder(pretty: false)
         var out = Data()
         for sample in samples {
-            if let encoded = try? enc.encode(sample) {
+            if let encoded = try? compactEncoder.encode(sample) {
                 out.append(encoded)
                 out.append(0x0A)
             }

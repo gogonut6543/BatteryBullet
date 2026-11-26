@@ -71,7 +71,7 @@ public final class FloatingHUDController: NSObject, @unchecked Sendable, NSWindo
     @MainActor
     public func show(viewModel: BatteryBulletViewModel) {
         boundViewModel = viewModel
-        viewModel.isUIActive = true
+        viewModel.setHUDVisible(true)
 
         if let existing = panel {
             updatePanelContent(for: viewModel, on: existing)
@@ -117,13 +117,19 @@ public final class FloatingHUDController: NSObject, @unchecked Sendable, NSWindo
 
     @MainActor
     public func hide() {
-        guard let panel else {
-            isVisible = false
-            return
+        let vm = boundViewModel
+        boundViewModel = nil
+
+        if let activePanel = panel {
+            persistOrigin(activePanel.frame.origin)
+            activePanel.delegate = nil
+            activePanel.orderOut(nil)
+            activePanel.contentView = nil
+            self.panel = nil
         }
-        persistOrigin(panel.frame.origin)
-        panel.orderOut(nil)
+
         isVisible = false
+        vm?.setHUDVisible(false)
     }
 
     // MARK: - Global Hotkey Registration (⌘⇧B)
@@ -355,7 +361,16 @@ public final class FloatingHUDController: NSObject, @unchecked Sendable, NSWindo
 
     public func windowWillClose(_ notification: Notification) {
         Task { @MainActor in
+            let vm = self.boundViewModel
+            self.boundViewModel = nil
+            if let activePanel = self.panel {
+                self.persistOrigin(activePanel.frame.origin)
+                activePanel.delegate = nil
+                activePanel.contentView = nil
+                self.panel = nil
+            }
             self.isVisible = false
+            vm?.setHUDVisible(false)
         }
     }
 }
@@ -443,9 +458,7 @@ public struct FloatingHUDView: View {
         )
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.14)) {
-                isHoveringControls = hovering
-            }
+            isHoveringControls = hovering
         }
     }
 
@@ -466,10 +479,14 @@ public struct FloatingHUDView: View {
         return HStack(spacing: 7) {
             // 1. Live Status LED + Battery % & Net W
             HStack(spacing: 5) {
-                Circle()
-                    .fill(vm.statusBadgeColor)
-                    .frame(width: 6.5, height: 6.5)
-                    .shadow(color: vm.statusBadgeColor.opacity(0.55), radius: 3)
+                ZStack {
+                    Circle()
+                        .fill(vm.statusBadgeColor.opacity(0.22))
+                        .frame(width: 10.5, height: 10.5)
+                    Circle()
+                        .fill(vm.statusBadgeColor)
+                        .frame(width: 6.5, height: 6.5)
+                }
 
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(alignment: .firstTextBaseline, spacing: 1) {

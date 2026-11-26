@@ -48,6 +48,7 @@ final class DaemonController: @unchecked Sendable {
     private var lastAppliedNativeTarget: Int?
     private var lastAppliedFanRPM: Int?
     private var lastExternalConnected: Bool?
+    private var lastIPCCommandAt: Date = .distantPast
     private var lastLoggedLEDError: String?
     private var lastLoggedFanError: String?
     private var lastLoggedLowPowerError: String?
@@ -79,75 +80,111 @@ final class DaemonController: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Runs a single control loop evaluation and actuates SMC charging, Cool-Charge fan, and Low Power Mode.
-    func tick(forceHardwareRefresh: Bool = false) {
-        let snapshot = telemetryProvider.readSnapshot()
-        let freshCapabilities = hardwareController.capabilities()
-        let now = Date()
-
+    /// Computes the adaptive GCD timer cadence (2s active vs. 8s steady with 1s E-Core coalescing leeway).
+    func recommendedTickSchedule(baseInterval: TimeInterval, now: Date = Date()) -> DaemonTickSchedule {
         lock.lock()
-        let acChanged = (lastExternalConnected != nil && lastExternalConnected != snapshot.isExternalConnected)
-        lastExternalConnected = snapshot.isExternalConnected
+        let state = controlState
+        let calRunning = calibration.isRunning
+        let disEnabled = policy.activeDischargeEnabled
+        let fanActive = fanOverrideActive
+        let secondsSinceIPC = now.timeIntervalSince(lastIPCCommandAt)
         lock.unlock()
 
-        let currentSystemLPM = lowPowerController.readSystemLowPowerMode(forceRefresh: forceHardwareRefresh || acChanged)
-
-        lock.lock()
-        defer { lock.unlock() }
-
-        self.latestTelemetry = snapshot
-        self.capabilities = freshCapabilities
-
-        let previousPolicy = self.policy
-        let decision = engine.evaluate(
-            policy: previousPolicy,
-            telemetry: snapshot,
-            calibration: self.calibration,
-            now: now
+        return DaemonTickScheduler.schedule(
+            controlState: state,
+            calibrationRunning: calRunning,
+            activeDischargeEnabled: disEnabled,
+            fanOverrideActive: fanActive,
+            secondsSinceLastIPC: secondsSinceIPC,
+            baseInterval: baseInterval
         )
+    }
 
-        self.policy = decision.updatedPolicy
-        self.calibration = decision.updatedCalibration
-        if self.policy != previousPolicy {
-            policyStore.save(self.policy)
+    /// Runs a single control loop evaluation and actuates SMC charging, Cool-Charge fan, and Low Power Mode.
+    func tick(forceHardwareRefresh: Bool = false) {
+        autoreleasepool {
+            let snapshot = telemetryProvider.readSnapshot()
+            let freshCapabilities = hardwareController.capabilities()
+            let now = Date()
+
+            lock.lock()
+            let acChanged = (lastExternalConnected != nil && lastExternalConnected != snapshot.isExternalConnected)
+            lastExternalConnected = snapshot.isExternalConnected
+            lock.unlock()
+
+            let currentSystemLPM = lowPowerController.readSystemLowPowerMode(forceRefresh: forceHardwareRefresh || acChanged)
+
+            lock.lock()
+            defer { lock.unlock() }
+
+            self.latestTelemetry = snapshot
+            self.capabilities = freshCapabilities
+
+            let previousPolicy = self.policy
+            let decision = engine.evaluate(
+                policy: previousPolicy,
+                telemetry: snapshot,
+                calibration: self.calibration,
+                now: now
+            )
+
+            self.policy = decision.updatedPolicy
+            self.calibration = decision.updatedCalibration
+            if self.policy != previousPolicy {
+                policyStore.save(self.policy)
+            }
+
+            // Manage sleep-prevention assertion for Active Discharge & Calibration.
+            sleepWatcher?.setPreventSleep(
+                decision.preventSleep,
+                reason: decision.actionDescription
+            )
+
+            ticksSinceRefresh += 1
+            let periodicRefresh = ticksSinceRefresh >= refreshIntervalTicks
+            if forceHardwareRefresh || periodicRefresh {
+                ticksSinceRefresh = 0
+            }
+
+            let applied = applyHardwareDirectives(
+                decision: decision,
+                telemetry: snapshot,
+                explicitForce: forceHardwareRefresh,
+                periodicRefresh: periodicRefresh
+            )
+            if applied.hasWriteCapability {
+                self.controlState = decision.controlState
+                self.lastHardwareAction = decision.actionDescription
+                self.lastError = applied.error
+            } else {
+                self.controlState = snapshot.isExternalConnected ? .monitoringOnly : .onBattery
+                self.lastHardwareAction = "\(decision.actionDescription) [monitoring-only]"
+                self.lastError = applied.error
+            }
+
+            // Cool-Charge Acoustic Fan evaluation & actuation.
+            applyCoolChargeFan(telemetry: snapshot, force: forceHardwareRefresh || periodicRefresh)
+
+            // Automatic macOS Low Power Mode evaluation & actuation.
+            applyLowPowerMode(
+                telemetry: snapshot,
+                systemLowPowerModeActive: currentSystemLPM,
+                adapterActivelyIsolated: decision.disableAdapter || engine.memory.lastDisableAdapter
+            )
         }
-
-        // Manage sleep-prevention assertion for Active Discharge & Calibration.
-        sleepWatcher?.setPreventSleep(
-            decision.preventSleep,
-            reason: decision.actionDescription
-        )
-
-        ticksSinceRefresh += 1
-        let needsRefresh = forceHardwareRefresh || ticksSinceRefresh >= refreshIntervalTicks
-        if needsRefresh {
-            ticksSinceRefresh = 0
-        }
-
-        let applied = applyHardwareDirectives(decision: decision, telemetry: snapshot, force: needsRefresh)
-        if applied.hasWriteCapability {
-            self.controlState = decision.controlState
-            self.lastHardwareAction = decision.actionDescription
-            self.lastError = applied.error
-        } else {
-            self.controlState = snapshot.isExternalConnected ? .monitoringOnly : .onBattery
-            self.lastHardwareAction = "\(decision.actionDescription) [monitoring-only]"
-            self.lastError = applied.error
-        }
-
-        // Cool-Charge Acoustic Fan evaluation & actuation.
-        applyCoolChargeFan(telemetry: snapshot, force: needsRefresh)
-
-        // Automatic macOS Low Power Mode evaluation & actuation.
-        applyLowPowerMode(
-            telemetry: snapshot,
-            systemLowPowerModeActive: currentSystemLPM,
-            adapterActivelyIsolated: decision.disableAdapter || engine.memory.lastDisableAdapter
-        )
     }
 
     /// Handles incoming IPC commands synchronously and triggers an immediate control tick on mutations.
     func handleCommand(_ command: DaemonCommand) -> DaemonResponse {
+        autoreleasepool {
+            lock.lock()
+            lastIPCCommandAt = Date()
+            lock.unlock()
+            return executeCommand(command)
+        }
+    }
+
+    private func executeCommand(_ command: DaemonCommand) -> DaemonResponse {
         switch command {
         case .ping:
             return DaemonResponse(ok: true, message: "pong")
@@ -678,8 +715,10 @@ final class DaemonController: @unchecked Sendable {
     private func applyHardwareDirectives(
         decision: ControlDecision,
         telemetry: BatteryTelemetrySnapshot,
-        force: Bool
+        explicitForce: Bool,
+        periodicRefresh: Bool
     ) -> (hasWriteCapability: Bool, error: String?) {
+        let force = explicitForce || periodicRefresh
         let canInhibit = capabilities.chargeInhibitBackend != .unavailable
         let canDischarge = capabilities.dischargeBackend != .unavailable
         let canLED = capabilities.supportsMagSafeLED
@@ -734,9 +773,20 @@ final class DaemonController: @unchecked Sendable {
         }
 
         /// macOS 27 path: hand macOS one target and let it hold it, instead of toggling SMC keys.
+        /// On periodic refresh ticks, check cheap in-process SMC `CHLT` first so we skip spawning
+        /// `pmset -g battlimit` whenever the hardware limit already matches `lastAppliedNativeTarget`.
         func applyNativeTarget() {
             let target = NativeLimitPlanner.target(decision: decision, stateOfCharge: telemetry.stateOfCharge)
-            guard force || lastAppliedNativeTarget != target else {
+            let currentCHLT: Int? = periodicRefresh
+                ? (telemetry.charger.hardwareChargeLimitPercent ?? hardwareController.readHardwareChargeLimit())
+                : nil
+            guard DaemonTickScheduler.shouldApplyNativeLimit(
+                desiredTarget: target,
+                lastAppliedTarget: lastAppliedNativeTarget,
+                hardwareCHLT: currentCHLT,
+                explicitForce: explicitForce,
+                periodicRefresh: periodicRefresh
+            ) else {
                 anyWriteSucceeded = true
                 return
             }

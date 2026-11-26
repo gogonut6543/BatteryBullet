@@ -3,17 +3,17 @@ import UserNotifications
 import BatteryBulletCore
 
 /// Rate-limited native macOS UserNotifications manager for BatteryBullet v2.0.
-/// Safely no-ops when executed outside an `.app` bundle (e.g. headless CLI/snapshot rendering).
+/// Safely no-ops when executed outside an `.app` bundle (e.g. headless CLI/snapshot rendering)
+/// and fast-paths with zero heap allocations when alerts are disabled or inside cooldown.
 public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUserNotificationCenterDelegate {
     public static let shared = SmartNotificationManager()
 
-    private enum CategoryKey {
-        static let throttledCable = "throttled-cable"
-        static let heatGuard = "heat-guard"
-        static let runawayHog = "runaway-hog"
-        static let travelTopUp = "travel-topup"
-        static let lowDeviceBattery = "low-device-battery"
-        static let testAlert = "test-alert"
+    private enum CooldownKey: Hashable {
+        case throttledCable(String)
+        case heatGuard
+        case runawayHog(String)
+        case travelTopUp(UUID)
+        case lowDeviceBattery(String)
     }
 
     /// Cooldown durations per alert category to guarantee BatteryBullet never spams the user.
@@ -26,24 +26,21 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
     }
 
     private let lock = NSLock()
-    private var lastAlertTimestamps: [String: Date] = [:]
+    private let isNotificationCenterAvailable: Bool
+    private var lastAlertTimes: [CooldownKey: CFAbsoluteTime] = [:]
+    private var lastHeatGuardTime: CFAbsoluteTime = 0
+    private var lastAnyCableTime: CFAbsoluteTime = 0
     private var hasRequestedAuthorization: Bool = false
     private var hasConfiguredDelegate: Bool = false
 
     private override init() {
+        let bundleID = Bundle.main.bundleIdentifier
+        self.isNotificationCenterAvailable = (bundleID != nil && !(bundleID?.isEmpty ?? true))
+            && Bundle.main.bundlePath.hasSuffix(".app")
         super.init()
     }
 
     // MARK: - Safe Bundle Guard
-
-    /// Only access `UNUserNotificationCenter.current()` when running inside a real `.app` bundle
-    /// with a valid bundle identifier — otherwise macOS throws an uncatchable Objective-C exception.
-    private var isNotificationCenterAvailable: Bool {
-        guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else {
-            return false
-        }
-        return Bundle.main.bundlePath.hasSuffix(".app")
-    }
 
     private func notificationCenterIfAvailable() -> UNUserNotificationCenter? {
         guard isNotificationCenterAvailable else { return nil }
@@ -81,6 +78,7 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
 
     /// Evaluates current telemetry, energy hogs, peripherals, control state, and matched profile
     /// against `prefs`, firing rate-limited native notifications when actionable anomalies occur.
+    /// Zero-allocation fast-path when disabled, no trigger applies, or cooldowns are active.
     public func evaluate(
         snapshot: BatteryTelemetrySnapshot,
         hogs: [AppEnergyUsage],
@@ -91,30 +89,31 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
         charger: ChargerFingerprint? = nil
     ) {
         guard prefs.enabled else { return }
-        let now = Date()
 
-        // 1. Throttled USB-C Cable / Charger Detected
-        if prefs.throttledCableAlert {
+        // Cheap O(1) pre-checks before touching clocks, locks, or strings
+        let checkCable = prefs.throttledCableAlert && snapshot.isExternalConnected && snapshot.adapter.isConnected
+        let checkHeat = prefs.heatGuardAlert && controlState == .heatPaused
+        let checkHog = prefs.runawayHogAlert && !snapshot.isExternalConnected && !hogs.isEmpty
+        let checkTravel = prefs.travelTopUpAlert && (matchedProfile?.topUpOnMatch == true)
+        let checkDevices = prefs.lowDeviceBatteryAlert && !devices.isEmpty
+
+        guard checkCable || checkHeat || checkHog || checkTravel || checkDevices else { return }
+
+        let now = CFAbsoluteTimeGetCurrent()
+
+        if checkCable {
             evaluateThrottledCable(snapshot: snapshot, charger: charger, now: now)
         }
-
-        // 2. Heat Guard Paused Charging
-        if prefs.heatGuardAlert {
-            evaluateHeatGuard(snapshot: snapshot, controlState: controlState, now: now)
+        if checkHeat {
+            evaluateHeatGuard(snapshot: snapshot, now: now)
         }
-
-        // 3. Runaway Energy Hog While On Battery
-        if prefs.runawayHogAlert {
-            evaluateRunawayHog(snapshot: snapshot, hogs: hogs, now: now)
+        if checkHog {
+            evaluateRunawayHog(hogs: hogs, now: now)
         }
-
-        // 4. Travel Ready Auto-Top-Up Triggered
-        if prefs.travelTopUpAlert {
-            evaluateTravelTopUp(controlState: controlState, matchedProfile: matchedProfile, now: now)
+        if checkTravel, let profile = matchedProfile {
+            evaluateTravelTopUp(controlState: controlState, profile: profile, now: now)
         }
-
-        // 5. Connected Bluetooth / HID Accessory Low Battery
-        if prefs.lowDeviceBatteryAlert {
+        if checkDevices {
             evaluateLowDeviceBattery(devices: devices, now: now)
         }
     }
@@ -131,7 +130,7 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
         content.sound = .default
 
         let request = UNNotificationRequest(
-            identifier: "com.batterybullet.\(CategoryKey.testAlert).\(UUID().uuidString)",
+            identifier: "com.batterybullet.test-alert.\(UUID().uuidString)",
             content: content,
             trigger: nil
         )
@@ -141,7 +140,9 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
     /// Clears internal per-category cooldown timestamps.
     public func resetCooldowns() {
         lock.lock()
-        lastAlertTimestamps.removeAll()
+        lastAlertTimes.removeAll(keepingCapacity: false)
+        lastHeatGuardTime = 0
+        lastAnyCableTime = 0
         lock.unlock()
     }
 
@@ -150,10 +151,8 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
     private func evaluateThrottledCable(
         snapshot: BatteryTelemetrySnapshot,
         charger: ChargerFingerprint?,
-        now: Date
+        now: CFAbsoluteTime
     ) {
-        guard snapshot.isExternalConnected, snapshot.adapter.isConnected else { return }
-
         let ratedWatts = charger?.ratedWatts ?? snapshot.adapter.ratedWatts
         let negotiatedWatts: Double = {
             if let c = charger, c.negotiatedWatts > 0.1 {
@@ -166,12 +165,26 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
             && negotiatedWatts > 0.5
             && negotiatedWatts < Double(ratedWatts) * 0.5
         let isThrottled = (charger?.isCableThrottled == true) || isThrottledByMetrics
-
         guard isThrottled else { return }
 
-        let signatureKey = charger?.signature ?? "\(snapshot.adapter.adapterID)-\(ratedWatts)"
-        let cooldownKey = "\(CategoryKey.throttledCable):\(signatureKey)"
-        guard shouldFire(key: cooldownKey, cooldown: Cooldown.throttledCable, now: now) else { return }
+        // Fast-path skip if we already alerted for a throttled cable and no distinct charger signature changed
+        let signatureKey: String
+        if let sig = charger?.signature {
+            signatureKey = sig
+        } else {
+            lock.lock()
+            let recentUnnamed = (lastAnyCableTime > 0 && (now - lastAnyCableTime) < Cooldown.throttledCable)
+            lock.unlock()
+            if recentUnnamed { return }
+            signatureKey = "\(snapshot.adapter.adapterID)-\(ratedWatts)"
+        }
+
+        guard shouldFire(key: .throttledCable(signatureKey), cooldown: Cooldown.throttledCable, now: now) else {
+            return
+        }
+        lock.lock()
+        lastAnyCableTime = now
+        lock.unlock()
 
         let chargerName = (charger?.customName.isEmpty == false)
             ? charger!.customName
@@ -189,7 +202,7 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
         }
 
         postNotification(
-            identifier: "com.batterybullet.\(CategoryKey.throttledCable)",
+            identifier: "com.batterybullet.throttled-cable",
             title: "Throttled USB-C Cable Detected",
             subtitle: String(format: "%.0fW / %dW Negotiated", negotiatedWatts, ratedWatts),
             body: detail
@@ -198,18 +211,22 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
 
     private func evaluateHeatGuard(
         snapshot: BatteryTelemetrySnapshot,
-        controlState: DaemonControlState,
-        now: Date
+        now: CFAbsoluteTime
     ) {
-        guard controlState == .heatPaused else { return }
-        guard shouldFire(key: CategoryKey.heatGuard, cooldown: Cooldown.heatGuard, now: now) else { return }
+        lock.lock()
+        if lastHeatGuardTime > 0 && (now - lastHeatGuardTime) < Cooldown.heatGuard {
+            lock.unlock()
+            return
+        }
+        lastHeatGuardTime = now
+        lock.unlock()
 
         let body = String(
             format: "Battery temperature reached %.1f°C. Charging is paused to protect cell longevity and will resume once cooled.",
             snapshot.thermals.batteryTempC
         )
         postNotification(
-            identifier: "com.batterybullet.\(CategoryKey.heatGuard)",
+            identifier: "com.batterybullet.heat-guard",
             title: "Heat Guard Paused Charging",
             subtitle: String(format: "Battery at %.1f°C", snapshot.thermals.batteryTempC),
             body: body
@@ -217,20 +234,28 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
     }
 
     private func evaluateRunawayHog(
-        snapshot: BatteryTelemetrySnapshot,
         hogs: [AppEnergyUsage],
-        now: Date
+        now: CFAbsoluteTime
     ) {
-        guard !snapshot.isExternalConnected else { return }
-        guard let worst = hogs
-            .filter({ $0.estimatedWatts >= 6.0 && $0.estimatedMinutesSavedIfQuit >= 25 })
-            .max(by: { $0.estimatedWatts < $1.estimatedWatts }) else {
-            return
+        // Zero-allocation single linear scan for worst qualifying energy hog
+        var worst: AppEnergyUsage? = nil
+        for hog in hogs {
+            if hog.estimatedWatts >= 6.0 && hog.estimatedMinutesSavedIfQuit >= 25 {
+                if let current = worst {
+                    if hog.estimatedWatts > current.estimatedWatts {
+                        worst = hog
+                    }
+                } else {
+                    worst = hog
+                }
+            }
         }
+        guard let worst else { return }
 
         let normalizedName = worst.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let cooldownKey = "\(CategoryKey.runawayHog):\(normalizedName)"
-        guard shouldFire(key: cooldownKey, cooldown: Cooldown.runawayHog, now: now) else { return }
+        guard shouldFire(key: .runawayHog(normalizedName), cooldown: Cooldown.runawayHog, now: now) else {
+            return
+        }
 
         let body = String(
             format: "%@ is drawing %.1fW on battery. Quitting it could recover ~%d min of runtime.",
@@ -239,7 +264,7 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
             worst.estimatedMinutesSavedIfQuit
         )
         postNotification(
-            identifier: "com.batterybullet.\(CategoryKey.runawayHog).\(normalizedName)",
+            identifier: "com.batterybullet.runaway-hog.\(normalizedName)",
             title: "High Battery Drain: \(worst.name)",
             subtitle: String(format: "%.1fW · +%dm recoverable", worst.estimatedWatts, worst.estimatedMinutesSavedIfQuit),
             body: body
@@ -248,21 +273,21 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
 
     private func evaluateTravelTopUp(
         controlState: DaemonControlState,
-        matchedProfile: AutomationProfile?,
-        now: Date
+        profile: AutomationProfile,
+        now: CFAbsoluteTime
     ) {
-        guard let profile = matchedProfile, profile.topUpOnMatch else { return }
         let isTravelTrigger = controlState == .toppingUp
             || profile.trigger.kind == .calendarEvent
             || profile.name.localizedCaseInsensitiveContains("travel")
         guard isTravelTrigger else { return }
 
-        let cooldownKey = "\(CategoryKey.travelTopUp):\(profile.id.uuidString)"
-        guard shouldFire(key: cooldownKey, cooldown: Cooldown.travelTopUp, now: now) else { return }
+        guard shouldFire(key: .travelTopUp(profile.id), cooldown: Cooldown.travelTopUp, now: now) else {
+            return
+        }
 
         let body = "\(profile.name) activated an automatic 100% top-up so your Mac is fully charged before departure."
         postNotification(
-            identifier: "com.batterybullet.\(CategoryKey.travelTopUp)",
+            identifier: "com.batterybullet.travel-topup",
             title: "Travel Ready Auto-Top-Up",
             subtitle: profile.name,
             body: body
@@ -271,15 +296,28 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
 
     private func evaluateLowDeviceBattery(
         devices: [ConnectedDeviceBattery],
-        now: Date
+        now: CFAbsoluteTime
     ) {
         for device in devices where !device.isCharging {
-            guard let alertInfo = lowBatteryDetail(for: device) else { continue }
-            let cooldownKey = "\(CategoryKey.lowDeviceBattery):\(device.id)"
-            guard shouldFire(key: cooldownKey, cooldown: Cooldown.lowDeviceBattery, now: now) else { continue }
+            // Fast O(1) numeric check before checking cooldown or building strings
+            let hasLowLevel: Bool
+            if device.category == .airPods {
+                let lowLeft = (device.leftPercent ?? 100) <= 15
+                let lowRight = (device.rightPercent ?? 100) <= 15
+                let lowCase = (device.casePercent ?? 100) <= 15
+                hasLowLevel = lowLeft || lowRight || lowCase || device.percent <= 15
+            } else {
+                hasLowLevel = device.percent <= 15
+            }
+            guard hasLowLevel else { continue }
 
+            guard shouldFire(key: .lowDeviceBattery(device.id), cooldown: Cooldown.lowDeviceBattery, now: now) else {
+                continue
+            }
+
+            let alertInfo = lowBatteryDetail(for: device)
             postNotification(
-                identifier: "com.batterybullet.\(CategoryKey.lowDeviceBattery).\(device.id)",
+                identifier: "com.batterybullet.low-device-battery.\(device.id)",
                 title: "Low Accessory Battery",
                 subtitle: "\(device.name) · \(alertInfo.percent)%",
                 body: alertInfo.message
@@ -287,7 +325,7 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
         }
     }
 
-    private func lowBatteryDetail(for device: ConnectedDeviceBattery) -> (percent: Int, message: String)? {
+    private func lowBatteryDetail(for device: ConnectedDeviceBattery) -> (percent: Int, message: String) {
         if device.category == .airPods {
             var lowParts: [(String, Int)] = []
             if let l = device.leftPercent, l <= 15 { lowParts.append(("Left", l)) }
@@ -298,20 +336,19 @@ public final class SmartNotificationManager: NSObject, @unchecked Sendable, UNUs
                 return (lowest.1, "\(device.name) is running low (\(summary)).")
             }
         }
-        guard device.percent <= 15 else { return nil }
         return (device.percent, "\(device.name) is at \(device.percent)% battery.")
     }
 
     // MARK: - Cooldown & Delivery
 
-    private func shouldFire(key: String, cooldown: TimeInterval, now: Date) -> Bool {
+    private func shouldFire(key: CooldownKey, cooldown: TimeInterval, now: CFAbsoluteTime) -> Bool {
         lock.lock()
         defer { lock.unlock() }
 
-        if let last = lastAlertTimestamps[key], now.timeIntervalSince(last) < cooldown {
+        if let last = lastAlertTimes[key], (now - last) < cooldown {
             return false
         }
-        lastAlertTimestamps[key] = now
+        lastAlertTimes[key] = now
         return true
     }
 

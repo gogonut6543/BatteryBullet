@@ -1,38 +1,29 @@
 import Foundation
 import Darwin
 import BatteryBulletCore
-import BatteryBulletIPC
 
-/// Reads and toggles macOS Low Power Mode via `/usr/bin/pmset`.
-/// Reading works unprivileged; toggling requires root (`geteuid() == 0`).
+/// Reads macOS Low Power Mode in-process via `ProcessInfo.processInfo.isLowPowerModeEnabled`
+/// (zero subprocess forks, <1 µs) and invokes `/usr/bin/pmset -a lowpowermode <0|1>` ONLY
+/// when an actual state transition is required and running as root.
 final class LowPowerModeController: @unchecked Sendable {
     private let lock = NSLock()
-    private var cachedActive: Bool = false
-    private var lastReadAt: Date = .distantPast
-    private let cacheTTL: TimeInterval = 5.0
+    /// Brief post-write grace window so an immediate read right after `pmset -a lowpowermode`
+    /// reflects the new state even before Darwin posts the ProcessInfo notification.
+    private var recentWriteOverride: (active: Bool, expiresAt: Date)?
+    private let writeGraceSeconds: TimeInterval = 2.0
 
     func readSystemLowPowerMode(forceRefresh: Bool = false) -> Bool {
-        lock.lock()
-        let now = Date()
-        if !forceRefresh && now.timeIntervalSince(lastReadAt) < cacheTTL {
-            let value = cachedActive
+        if !forceRefresh {
+            lock.lock()
+            if let pending = recentWriteOverride, Date() < pending.expiresAt {
+                let value = pending.active
+                lock.unlock()
+                return value
+            }
+            recentWriteOverride = nil
             lock.unlock()
-            return value
         }
-        lock.unlock()
-
-        let parsed = runPmset(arguments: ["-g"]).flatMap { output in
-            LowPowerModeEngine.parsePmsetLowPowerMode(output: output)
-        }
-
-        lock.lock()
-        if let parsed {
-            cachedActive = parsed
-        }
-        lastReadAt = Date()
-        let result = cachedActive
-        lock.unlock()
-        return result
+        return ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
     func setSystemLowPowerMode(_ enabled: Bool) -> Result<String, Error> {
@@ -57,8 +48,7 @@ final class LowPowerModeController: @unchecked Sendable {
 
         if process.terminationStatus == 0 {
             lock.lock()
-            cachedActive = enabled
-            lastReadAt = Date()
+            recentWriteOverride = (active: enabled, expiresAt: Date().addingTimeInterval(writeGraceSeconds))
             lock.unlock()
             return .success("pmset -a lowpowermode \(flag)")
         }
@@ -67,26 +57,6 @@ final class LowPowerModeController: @unchecked Sendable {
         let errText = String(data: errData, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(process.terminationStatus)"
         return .failure(LowPowerModeError.executionFailed(errText))
-    }
-
-    private func runPmset(arguments: [String]) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-        process.arguments = arguments
-
-        let stdoutPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = FileHandle.nullDevice
-
-        do {
-            try process.run()
-            let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
-            return String(data: data, encoding: .utf8)
-        } catch {
-            return nil
-        }
     }
 }
 

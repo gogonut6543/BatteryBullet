@@ -59,18 +59,19 @@ public struct MenuBarPopoverView: View {
         .frame(width: 390)
         .background(
             ZStack {
-                VisualEffectBackground(material: .popover, blendingMode: .behindWindow)
+                VisualEffectBackground(material: .popover, blendingMode: .behindWindow, state: .followsWindowActiveState)
                 BBColors.windowBackdrop.opacity(0.62)
             }
         )
         .onAppear {
-            vm.isUIActive = true
             if staticPhase == nil {
-                vm.refreshNow(forceDeep: false)
+                vm.setPopoverVisible(true)
             }
         }
         .onDisappear {
-            vm.isUIActive = false
+            if staticPhase == nil {
+                vm.setPopoverVisible(false)
+            }
         }
     }
 

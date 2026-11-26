@@ -105,31 +105,44 @@ void bb_smc_probe_key(io_connect_t conn, const char *key4, BBSMCKeyProbe *out) {
     }
 }
 
-bool bb_smc_read_key(io_connect_t conn, const char *key4, BBSMCReadResult *out) {
-    if (!conn || !key4 || strlen(key4) != 4 || !out) return false;
+bool bb_smc_read_key_with_info(io_connect_t conn, const char *key4, uint32_t dataSize, const char dataType[5], uint8_t dataAttributes, BBSMCReadResult *out) {
+    if (!conn || !key4 || strlen(key4) != 4 || !out || dataSize == 0 || dataSize > 32) return false;
     memset(out, 0, sizeof(*out));
-    uint32_t sz = 0;
-    int32_t krInfo = 0;
-    if (!bb_smc_key_exists(conn, key4, &sz, out->dataType, &out->dataAttributes, &krInfo)) {
-        out->kernReturn = krInfo;
-        return false;
+    out->dataSize = dataSize;
+    if (dataType) {
+        memcpy(out->dataType, dataType, 4);
+        out->dataType[4] = '\0';
     }
-    out->dataSize = sz;
-    if (sz == 0 || sz > 32) return false;
+    out->dataAttributes = dataAttributes;
+
     BBSMCKeyData_t inData;
     BBSMCKeyData_t outData;
     memset(&inData, 0, sizeof(inData));
     memset(&outData, 0, sizeof(outData));
     inData.key = bb_fourcc(key4);
-    inData.keyInfo.dataSize = sz;
+    inData.keyInfo.dataSize = dataSize;
     inData.data8 = 5; // kSMCReadKey
     size_t outSizeBytes = sizeof(outData);
     kern_return_t kr = IOConnectCallStructMethod(conn, 2, &inData, sizeof(inData), &outData, &outSizeBytes);
     out->kernReturn = kr;
     out->smcResult = outData.result;
     if (kr != kIOReturnSuccess || outData.result != 0) return false;
-    memcpy(out->bytes, outData.bytes, sz);
+    memcpy(out->bytes, outData.bytes, dataSize);
     return true;
+}
+
+bool bb_smc_read_key(io_connect_t conn, const char *key4, BBSMCReadResult *out) {
+    if (!conn || !key4 || strlen(key4) != 4 || !out) return false;
+    memset(out, 0, sizeof(*out));
+    uint32_t sz = 0;
+    int32_t krInfo = 0;
+    char dtype[5] = {0};
+    uint8_t attr = 0;
+    if (!bb_smc_key_exists(conn, key4, &sz, dtype, &attr, &krInfo)) {
+        out->kernReturn = krInfo;
+        return false;
+    }
+    return bb_smc_read_key_with_info(conn, key4, sz, dtype, attr, out);
 }
 
 kern_return_t bb_smc_write_key(io_connect_t conn, const char *key4, const uint8_t *bytes, uint32_t size, int8_t *outResult) {

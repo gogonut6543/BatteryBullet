@@ -658,10 +658,14 @@ public struct ChargeHardwareTabView: View {
                     icon: "lightbulb.led.fill",
                     iconColor: ledPreviewColor(vm.policy.magSafeLED)
                 ) {
-                    Circle()
-                        .fill(ledPreviewColor(vm.policy.magSafeLED))
-                        .frame(width: 10, height: 10)
-                        .shadow(color: ledPreviewColor(vm.policy.magSafeLED).opacity(0.65), radius: 4)
+                    ZStack {
+                        Circle()
+                            .fill(ledPreviewColor(vm.policy.magSafeLED).opacity(0.22))
+                            .frame(width: 16, height: 16)
+                        Circle()
+                            .fill(ledPreviewColor(vm.policy.magSafeLED))
+                            .frame(width: 9, height: 9)
+                    }
                 }
 
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {

@@ -26,7 +26,7 @@ public struct DashboardWindowView: View {
             }
             .background(
                 ZStack {
-                    VisualEffectBackground(material: .underWindowBackground, blendingMode: .behindWindow)
+                    VisualEffectBackground(material: .underWindowBackground, blendingMode: .behindWindow, state: .followsWindowActiveState)
                     BBColors.windowBackdrop.opacity(0.86)
                 }
             )
@@ -53,7 +53,7 @@ public struct DashboardWindowView: View {
                 .background(
                     Capsule(style: .continuous)
                         .fill(BBColors.cardSurfaceElevated)
-                        .shadow(color: Color.black.opacity(0.28), radius: 14, y: 6)
+                        .shadow(color: Color.black.opacity(0.18), radius: 4, y: 2)
                 )
                 .overlay(
                     Capsule(style: .continuous)
@@ -68,9 +68,13 @@ public struct DashboardWindowView: View {
         }
         .frame(minWidth: 940, minHeight: 640)
         .onAppear {
-            vm.isUIActive = true
             if staticPhase == nil {
-                vm.refreshNow(forceDeep: true)
+                vm.setDashboardVisible(true)
+            }
+        }
+        .onDisappear {
+            if staticPhase == nil {
+                vm.setDashboardVisible(false)
             }
         }
     }
@@ -197,19 +201,14 @@ public struct DashboardWindowView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 14)
         }
-        .background(
-            ZStack {
-                VisualEffectBackground(material: .sidebar, blendingMode: .behindWindow)
-                BBColors.sidebarBackdrop.opacity(0.75)
-            }
-        )
+        .background(BBColors.sidebarBackdrop.opacity(0.76))
     }
 
     private func sidebarNavButton(_ tab: DashboardTab) -> some View {
         let selected = vm.selectedTab == tab
         return Button {
             withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
-                vm.selectedTab = tab
+                vm.setActiveDashboardTab(tab)
             }
         } label: {
             HStack(spacing: 9) {
@@ -334,7 +333,7 @@ public struct DashboardWindowView: View {
                 .fill(BBColors.hairline)
                 .frame(height: 1)
 
-            // Active Tab Content
+            // Active Tab Content (strictly mounts ONLY the active tab, tearing down inactive Charts layers)
             Group {
                 switch vm.selectedTab {
                 case .power:
@@ -349,6 +348,7 @@ public struct DashboardWindowView: View {
                     SystemDaemonTabView(vm: vm)
                 }
             }
+            .id(vm.selectedTab)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

@@ -969,3 +969,93 @@ public struct LowPowerModeEngine: Sendable, Equatable {
         }
     }
 }
+
+// MARK: - Adaptive Steady-State Daemon Cadence & Native Limit Refresh Policy
+
+/// Computed GCD timer cadence & coalescing leeway for `batterybulletd`.
+public struct DaemonTickSchedule: Equatable, Sendable {
+    public var intervalSeconds: TimeInterval
+    public var leewayMilliseconds: Int
+    public var isSteadyState: Bool
+
+    public init(intervalSeconds: TimeInterval, leewayMilliseconds: Int, isSteadyState: Bool) {
+        self.intervalSeconds = intervalSeconds
+        self.leewayMilliseconds = leewayMilliseconds
+        self.isSteadyState = isSteadyState
+    }
+}
+
+/// Pure, deterministic scheduler deciding when `batterybulletd` stays at its active cadence (e.g. 2s)
+/// vs. relaxing to E-Core-coalesced steady-state cadence (8s, 1s leeway), and whether a periodic
+/// `.nativeLimit` refresh actually needs to invoke `nativeLimit.apply(target:)` after checking SMC `CHLT`.
+public enum DaemonTickScheduler {
+    public static let defaultSteadyIntervalSeconds: TimeInterval = 8.0
+    public static let defaultActiveLeewayMs: Int = 200
+    public static let defaultSteadyLeewayMs: Int = 1000
+    public static let defaultIPCActiveWindowSeconds: TimeInterval = 15.0
+
+    public static func schedule(
+        controlState: DaemonControlState,
+        calibrationRunning: Bool,
+        activeDischargeEnabled: Bool,
+        fanOverrideActive: Bool,
+        secondsSinceLastIPC: TimeInterval,
+        baseInterval: TimeInterval = 2.0,
+        steadyInterval: TimeInterval = defaultSteadyIntervalSeconds,
+        ipcActiveWindowSeconds: TimeInterval = defaultIPCActiveWindowSeconds
+    ) -> DaemonTickSchedule {
+        let clampedBase = min(60.0, max(0.25, baseInterval))
+        let isWithinIPCWindow = secondsSinceLastIPC >= 0 && secondsSinceLastIPC < ipcActiveWindowSeconds
+
+        if calibrationRunning || activeDischargeEnabled || fanOverrideActive || isWithinIPCWindow {
+            return DaemonTickSchedule(
+                intervalSeconds: clampedBase,
+                leewayMilliseconds: defaultActiveLeewayMs,
+                isSteadyState: false
+            )
+        }
+
+        switch controlState {
+        case .chargingToLimit, .toppingUp, .discharging, .calibrating, .heatPaused:
+            return DaemonTickSchedule(
+                intervalSeconds: clampedBase,
+                leewayMilliseconds: defaultActiveLeewayMs,
+                isSteadyState: false
+            )
+
+        case .holdingAtLimit, .sailingDrifting, .onBattery, .manualPaused, .monitoringOnly:
+            return DaemonTickSchedule(
+                intervalSeconds: max(clampedBase, steadyInterval),
+                leewayMilliseconds: defaultSteadyLeewayMs,
+                isSteadyState: true
+            )
+        }
+    }
+
+    /// Returns `true` ONLY when `nativeLimit.apply(target:)` actually needs to run.
+    /// During periodic refresh ticks, if cheap in-process SMC `CHLT` already matches `target`
+    /// (or `target == 100` with `CHLT` absent/100), skips spawning `pmset -g battlimit`.
+    public static func shouldApplyNativeLimit(
+        desiredTarget: Int,
+        lastAppliedTarget: Int?,
+        hardwareCHLT: Int?,
+        explicitForce: Bool,
+        periodicRefresh: Bool
+    ) -> Bool {
+        if explicitForce {
+            return true
+        }
+        if lastAppliedTarget != desiredTarget {
+            return true
+        }
+        guard periodicRefresh else {
+            return false
+        }
+        // Periodic drift check via cheap in-process SMC CHLT key.
+        if let chlt = hardwareCHLT {
+            return chlt != desiredTarget
+        }
+        // If CHLT is absent when target is 100 (unlimited), treat as matching to avoid unnecessary forks.
+        return desiredTarget < 100
+    }
+}

@@ -160,32 +160,81 @@ public struct MicroLabel: View {
     }
 }
 
-// MARK: - Native macOS Vibrancy & Dot-Matrix Background
+// MARK: - Native macOS Vibrancy & Shared-Tile Dot-Matrix Background
 
 public struct VisualEffectBackground: NSViewRepresentable {
     public var material: NSVisualEffectView.Material
     public var blendingMode: NSVisualEffectView.BlendingMode
+    public var state: NSVisualEffectView.State
 
     public init(
         material: NSVisualEffectView.Material = .underWindowBackground,
-        blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+        blendingMode: NSVisualEffectView.BlendingMode = .behindWindow,
+        state: NSVisualEffectView.State = .followsWindowActiveState
     ) {
         self.material = material
         self.blendingMode = blendingMode
+        self.state = state
     }
 
     public func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.material = material
         view.blendingMode = blendingMode
-        view.state = .active
+        view.state = state
         return view
     }
 
     public func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
-        nsView.state = .active
+        if nsView.material != material { nsView.material = material }
+        if nsView.blendingMode != blendingMode { nsView.blendingMode = blendingMode }
+        if nsView.state != state { nsView.state = state }
+    }
+}
+
+/// Shared ~4 KB 2x pattern tiles for `DotGridBackground`, avoiding per-card full-size Retina Canvas bitmaps.
+private enum DotGridTileCache {
+    static let darkTile: NSImage = makeTile(spacing: 11, dotRadius: 0.85, color: NSColor(calibratedWhite: 1.0, alpha: 0.075))
+    static let lightTile: NSImage = makeTile(spacing: 11, dotRadius: 0.85, color: NSColor(calibratedWhite: 0.0, alpha: 0.070))
+
+    private static func makeTile(spacing: CGFloat, dotRadius: CGFloat, color: NSColor) -> NSImage {
+        let scale: CGFloat = 2.0
+        let px = Int(spacing * scale)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: px,
+            pixelsHigh: px,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return NSImage(size: NSSize(width: spacing, height: spacing))
+        }
+        rep.size = NSSize(width: spacing, height: spacing)
+
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            ctx.shouldAntialias = true
+            color.setFill()
+            let diameter = dotRadius * 2
+            let dotRect = NSRect(
+                x: spacing * 0.5 - dotRadius,
+                y: spacing * 0.5 - dotRadius,
+                width: diameter,
+                height: diameter
+            )
+            NSBezierPath(ovalIn: dotRect).fill()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        let image = NSImage(size: NSSize(width: spacing, height: spacing))
+        image.addRepresentation(rep)
+        return image
     }
 }
 
@@ -193,27 +242,17 @@ public struct DotGridBackground: View {
     public var spacing: CGFloat = 11
     public var dotRadius: CGFloat = 0.85
 
+    @Environment(\.colorScheme) private var colorScheme
+
     public init(spacing: CGFloat = 11, dotRadius: CGFloat = 0.85) {
         self.spacing = spacing
         self.dotRadius = dotRadius
     }
 
     public var body: some View {
-        Canvas { context, size in
-            let cols = Int(size.width / spacing) + 1
-            let rows = Int(size.height / spacing) + 1
-            var path = Path()
-            let diameter = dotRadius * 2
-            for row in 0...rows {
-                let y = CGFloat(row) * spacing + spacing * 0.5
-                for col in 0...cols {
-                    let x = CGFloat(col) * spacing + spacing * 0.5
-                    path.addEllipse(in: CGRect(x: x - dotRadius, y: y - dotRadius, width: diameter, height: diameter))
-                }
-            }
-            context.fill(path, with: .color(BBColors.dotGrid))
-        }
-        .allowsHitTesting(false)
+        Image(nsImage: colorScheme == .dark ? DotGridTileCache.darkTile : DotGridTileCache.lightTile)
+            .resizable(resizingMode: .tile)
+            .allowsHitTesting(false)
     }
 }
 
@@ -578,7 +617,6 @@ public struct TactileDetentSlider: View {
                         RoundedRectangle(cornerRadius: 4.5, style: .continuous)
                             .fill(isDragging ? BBColors.signalOrange : BBColors.cardSurfaceElevated)
                             .frame(width: 14, height: 22)
-                            .shadow(color: Color.black.opacity(0.28), radius: 3, x: 0, y: 1.5)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 4.5, style: .continuous)
                                     .strokeBorder(

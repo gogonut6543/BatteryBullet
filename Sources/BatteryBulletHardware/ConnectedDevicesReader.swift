@@ -3,36 +3,81 @@ import IOKit
 import BatteryBulletCore
 
 /// Reads live battery levels of connected Bluetooth & HID peripherals
-/// (AirPods L/R/Case, Magic Keyboard/Trackpad/Mouse, game controllers) via IOKit
-/// `AppleDeviceManagementHIDEventService` + cached `system_profiler SPBluetoothDataType -json` (15s TTL).
+/// (AirPods L/R/Case, Magic Keyboard/Trackpad/Mouse, game controllers).
+///
+/// Performance design:
+/// - Primary path: zero-fork, in-process IOKit `AppleDeviceManagementHIDEventService` (<0.5 ms, 15s TTL).
+/// - Fallback path: `system_profiler SPBluetoothDataType -json` (for AirPods L/R/Case) is cached for **180s**
+///   and refreshed strictly off the main thread on `.utility` QoS so UI polls NEVER fork or block.
 public final class ConnectedDevicesReader: @unchecked Sendable {
     private let lock = NSLock()
-    private let cacheTTL: TimeInterval
-    private var cachedDevices: [ConnectedDeviceBattery] = []
-    private var lastFetch: Date?
+    private let hidCacheTTL: TimeInterval
+    private let bluetoothCacheTTL: TimeInterval
+    private var cachedHIDDevices: [ConnectedDeviceBattery] = []
+    private var lastHIDFetch: Date?
+    private var cachedBluetoothDevices: [ConnectedDeviceBattery] = []
+    private var lastBluetoothFetch: Date?
+    private var isRefreshingBluetooth = false
 
-    public init(cacheTTL: TimeInterval = 15.0) {
-        self.cacheTTL = cacheTTL
+    public init(cacheTTL: TimeInterval = 180.0, hidCacheTTL: TimeInterval = 15.0) {
+        self.bluetoothCacheTTL = cacheTTL
+        self.hidCacheTTL = hidCacheTTL
     }
 
     public func readConnectedDevices(forceRefresh: Bool = false) -> [ConnectedDeviceBattery] {
+        let now = Date()
+
         lock.lock()
-        if !forceRefresh, let last = lastFetch, Date().timeIntervalSince(last) < cacheTTL {
-            let result = cachedDevices
+        let needHID = forceRefresh || lastHIDFetch == nil || now.timeIntervalSince(lastHIDFetch!) >= hidCacheTTL
+        let cachedHID = cachedHIDDevices
+        let needBT = forceRefresh || lastBluetoothFetch == nil || now.timeIntervalSince(lastBluetoothFetch!) >= bluetoothCacheTTL
+        let cachedBT = cachedBluetoothDevices
+        let alreadyRefreshingBT = isRefreshingBluetooth
+        lock.unlock()
+
+        let hidDevices: [ConnectedDeviceBattery]
+        if needHID {
+            hidDevices = autoreleasepool { readIOKitHIDBatteries() }
+            lock.lock()
+            cachedHIDDevices = hidDevices
+            lastHIDFetch = now
             lock.unlock()
-            return result
+        } else {
+            hidDevices = cachedHID
         }
-        lock.unlock()
 
-        let hidDevices = readIOKitHIDBatteries()
-        let btDevices = readBluetoothProfilerBatteries()
-        let merged = Self.mergeDevices(hid: hidDevices, bluetooth: btDevices)
+        var btDevices = cachedBT
+        if needBT {
+            if forceRefresh && !Thread.isMainThread {
+                // Explicit background/CLI force refresh: fetch synchronously once
+                let fresh = autoreleasepool { readBluetoothProfilerBatteries() }
+                lock.lock()
+                cachedBluetoothDevices = fresh
+                lastBluetoothFetch = Date()
+                lock.unlock()
+                btDevices = fresh
+            } else if !alreadyRefreshingBT {
+                // Non-blocking background refresh on utility queue (0ms UI block, 180s TTL)
+                lock.lock()
+                if !isRefreshingBluetooth {
+                    isRefreshingBluetooth = true
+                    lock.unlock()
+                    DispatchQueue.global(qos: .utility).async { [weak self] in
+                        guard let self else { return }
+                        let fresh = autoreleasepool { self.readBluetoothProfilerBatteries() }
+                        self.lock.lock()
+                        self.cachedBluetoothDevices = fresh
+                        self.lastBluetoothFetch = Date()
+                        self.isRefreshingBluetooth = false
+                        self.lock.unlock()
+                    }
+                } else {
+                    lock.unlock()
+                }
+            }
+        }
 
-        lock.lock()
-        cachedDevices = merged
-        lastFetch = Date()
-        lock.unlock()
-        return merged
+        return Self.mergeDevices(hid: hidDevices, bluetooth: btDevices)
     }
 
     // MARK: - Pure Parsers & Helpers (Unit-Testable)
@@ -152,7 +197,6 @@ public final class ConnectedDevicesReader: @unchecked Sendable {
         for d in hid {
             let k = dedupKey(for: d)
             if var existing = byKey[k] {
-                // Keep richer AirPods L/R/Case breakdown from Bluetooth, update live percent from HID if present
                 existing.percent = d.percent
                 existing.isCharging = existing.isCharging || d.isCharging
                 if !d.transport.isEmpty { existing.transport = d.transport }

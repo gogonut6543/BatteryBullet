@@ -294,11 +294,19 @@ func runHardwareTests() -> BBTestSuiteResult {
         r.expect(hog.estimatedMinutesSavedIfQuit >= 0, "estimatedMinutesSavedIfQuit must be >=0")
     }
 
-    // Live v2.0 Power Rail Breakdown (IOReport + SMC)
+    // Live v2.0 Power Rail Breakdown (IOReport + SMC) + zero-blocking warm poll verification
     let rails = provider.readPowerRails()
     r.expect(rails.source != "Unavailable", "PowerRailBreakdown should succeed via IOReport or SMC, got \(rails.source)")
     r.expect(rails.totalWatts > 0.0 && rails.totalWatts < 350.0, "PowerRailBreakdown totalWatts expected (0,350)W, got \(rails.totalWatts)W")
     r.expect(rails.cpuWatts >= 0 && rails.gpuWatts >= 0 && rails.aneWatts >= 0 && rails.dramWatts >= 0 && rails.otherWatts >= 0, "All rail watts must be non-negative")
+
+    let warmStart = ProcessInfo.processInfo.systemUptime
+    let warmRails = provider.readPowerRails()
+    let warmElapsedMs = (ProcessInfo.processInfo.systemUptime - warmStart) * 1000.0
+    r.expect(warmRails.totalWatts > 0.0 && warmElapsedMs < 50.0, "Warm readPowerRails() must be non-blocking (<50ms), took \(String(format: "%.1f", warmElapsedMs))ms")
+
+    // Verify SMC KeyInfo cache populated (eliminates redundant kSMCGetKeyInfo kernel traps)
+    r.expect(SMCConnection.shared.cachedKeyInfoCount >= 10, "SMC KeyInfo cache should hold >=10 keys after telemetry read, got \(SMCConnection.shared.cachedKeyInfoCount)")
 
     // Live v2.0 SMC Fan Controller Read-Only Probe
     let fanState = fanController.readFanState()
@@ -306,14 +314,21 @@ func runHardwareTests() -> BBTestSuiteResult {
     r.expect(fanState.rpmMax > fanState.rpmMin && fanState.rpmMin >= 1000, "Expected valid F0Mn/F0Mx RPM bounds, got \(fanState.rpmMin)...\(fanState.rpmMax)")
     r.expect(fanState.supportsManualControl, "Expected F0md/F0Tg manual fan keys present on host")
 
-    // Live v2.0 Connected Devices Reader (gracefully returns 0 or more without crashing)
+    // Live v2.0 Connected Devices Reader (non-blocking zero-fork fast path)
+    let devStart = ProcessInfo.processInfo.systemUptime
     let connectedDevices = provider.readConnectedDevices()
+    let devElapsedMs = (ProcessInfo.processInfo.systemUptime - devStart) * 1000.0
+    r.expect(devElapsedMs < 250.0, "ConnectedDevicesReader fast path should not block on system_profiler (<250ms), took \(String(format: "%.1f", devElapsedMs))ms")
     for dev in connectedDevices {
         r.expect((0...100).contains(dev.percent) && !dev.name.isEmpty, "Invalid connected device: \(dev)")
     }
 
-    // Live v2.0 Sleep Forensics Reader (pmset -g log + assertions, privacy sanitized)
+    // Live v2.0 Sleep Forensics Reader (streaming bounded-memory parser + 180s cache)
     let sleepReport = provider.readSleepForensics()
+    let sleepCacheStart = ProcessInfo.processInfo.systemUptime
+    let cachedSleepReport = provider.readSleepForensics()
+    let sleepCacheMs = (ProcessInfo.processInfo.systemUptime - sleepCacheStart) * 1000.0
+    r.expect(sleepCacheMs < 10.0 && cachedSleepReport.generatedAt == sleepReport.generatedAt, "SleepForensicsReader cached read should be <10ms, took \(String(format: "%.2f", sleepCacheMs))ms")
     r.expect(sleepReport.totalDarkWakes24h >= 0 && sleepReport.totalPercentLostAsleep24h >= 0, "Sleep forensics counters must be non-negative")
     for a in sleepReport.activeAssertions {
         r.expect(!a.assertionName.contains("/Users/") && !a.processName.contains("/Users/"), "Active assertions must strip /Users/ paths")

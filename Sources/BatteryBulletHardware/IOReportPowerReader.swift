@@ -20,30 +20,34 @@ public final class IOReportPowerReader: @unchecked Sendable {
         }
     }
 
-    /// Samples real-time power rails. Cold-starts with a short 200ms delta window; subsequent calls are instant.
-    public func readPowerRails(systemTotalWatts: Double? = nil) -> PowerRailBreakdown {
-        let iorSample = sampleIOReport()
-        let smcPHPC = readSMCWatts("PHPC")
-        let smcPMVR = readSMCWatts("PMVR")
-        let smcPSTR = readSMCWatts("PSTR")
+    /// Samples real-time power rails using the persistent IOReport subscription with zero blocking on steady-state polls.
+    /// When `allowColdSeed` is true and no prior sample exists yet (e.g., first CLI call), uses a short 60ms seed window;
+    /// all subsequent calls compute `prevSample -> currSample` with zero sleep.
+    public func readPowerRails(systemTotalWatts: Double? = nil, allowColdSeed: Bool = true) -> PowerRailBreakdown {
+        autoreleasepool {
+            let iorSample = sampleIOReport(coldWaitMs: allowColdSeed ? 60 : 0)
+            let smcPHPC = readSMCWatts("PHPC")
+            let smcPMVR = readSMCWatts("PMVR")
+            let smcPSTR = readSMCWatts("PSTR")
 
-        return Self.fusePowerRails(
-            iorValid: iorSample?.valid ?? false,
-            iorCPU: iorSample?.cpuWatts ?? 0,
-            iorGPU: iorSample?.gpuWatts ?? 0,
-            iorANE: iorSample?.aneWatts ?? 0,
-            iorDRAM: iorSample?.dramWatts ?? 0,
-            hasLiveCPU: iorSample?.hasLiveCPU ?? false,
-            hasLiveGPU: iorSample?.hasLiveGPU ?? false,
-            hasLiveANE: iorSample?.hasLiveANE ?? false,
-            hasLiveDRAM: iorSample?.hasLiveDRAM ?? false,
-            cumDramRatio: iorSample?.cumulativeDramRatio ?? 0.11,
-            cumAneRatio: iorSample?.cumulativeAneRatio ?? 0.01,
-            smcPHPC: smcPHPC,
-            smcPMVR: smcPMVR,
-            smcPSTR: smcPSTR,
-            systemTotalWatts: systemTotalWatts
-        )
+            return Self.fusePowerRails(
+                iorValid: iorSample?.valid ?? false,
+                iorCPU: iorSample?.cpuWatts ?? 0,
+                iorGPU: iorSample?.gpuWatts ?? 0,
+                iorANE: iorSample?.aneWatts ?? 0,
+                iorDRAM: iorSample?.dramWatts ?? 0,
+                hasLiveCPU: iorSample?.hasLiveCPU ?? false,
+                hasLiveGPU: iorSample?.hasLiveGPU ?? false,
+                hasLiveANE: iorSample?.hasLiveANE ?? false,
+                hasLiveDRAM: iorSample?.hasLiveDRAM ?? false,
+                cumDramRatio: iorSample?.cumulativeDramRatio ?? 0.11,
+                cumAneRatio: iorSample?.cumulativeAneRatio ?? 0.01,
+                smcPHPC: smcPHPC,
+                smcPMVR: smcPMVR,
+                smcPSTR: smcPSTR,
+                systemTotalWatts: systemTotalWatts
+            )
+        }
     }
 
     /// Pure unit-conversion helper for IOReport energy counters (`nJ`, `uJ`, `mJ`, `J`).
@@ -161,7 +165,7 @@ public final class IOReportPowerReader: @unchecked Sendable {
 
     // MARK: - Private
 
-    private func sampleIOReport() -> BBIOReportEnergySample? {
+    private func sampleIOReport(coldWaitMs: UInt32) -> BBIOReportEnergySample? {
         lock.lock()
         if !attemptedCreate {
             attemptedCreate = true
@@ -172,7 +176,7 @@ public final class IOReportPowerReader: @unchecked Sendable {
 
         guard let s else { return nil }
         var sample = BBIOReportEnergySample()
-        guard bb_ioreport_sample_delta(s, 200, &sample), sample.valid else {
+        guard bb_ioreport_sample_delta(s, coldWaitMs, &sample), sample.valid else {
             return nil
         }
         return sample

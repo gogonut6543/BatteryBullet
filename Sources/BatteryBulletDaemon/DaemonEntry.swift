@@ -89,6 +89,61 @@ private struct DaemonCLIOptions {
     }
 }
 
+/// Encapsulates the adaptive `.utility` QoS GCD control-loop timer so schedule transitions
+/// (`2s` active <-> `8s` steady with 1s E-Core coalescing leeway) stay strictly serialized on `loopQueue`.
+private final class AdaptiveDaemonLoop: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.batterybullet.daemon.loop", qos: .utility)
+    private let timer: DispatchSourceTimer
+    private let baseInterval: TimeInterval
+    private let controller: DaemonController
+    private var currentSchedule: DaemonTickSchedule
+
+    init(controller: DaemonController, baseInterval: TimeInterval) {
+        self.controller = controller
+        self.baseInterval = baseInterval
+        self.timer = DispatchSource.makeTimerSource(queue: queue)
+        self.currentSchedule = controller.recommendedTickSchedule(baseInterval: baseInterval)
+
+        self.timer.schedule(
+            deadline: .now() + currentSchedule.intervalSeconds,
+            repeating: currentSchedule.intervalSeconds,
+            leeway: .milliseconds(currentSchedule.leewayMilliseconds)
+        )
+        self.timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            autoreleasepool {
+                self.controller.tick()
+                self.applyScheduleIfNeededOnQueue()
+            }
+        }
+    }
+
+    func start() {
+        timer.resume()
+    }
+
+    func refreshScheduleAsync() {
+        queue.async { [weak self] in
+            self?.applyScheduleIfNeededOnQueue()
+        }
+    }
+
+    func stop() {
+        timer.cancel()
+    }
+
+    private func applyScheduleIfNeededOnQueue() {
+        let next = controller.recommendedTickSchedule(baseInterval: baseInterval)
+        guard next != currentSchedule else { return }
+        currentSchedule = next
+        timer.schedule(
+            deadline: .now() + next.intervalSeconds,
+            repeating: next.intervalSeconds,
+            leeway: .milliseconds(next.leewayMilliseconds)
+        )
+    }
+}
+
 @main
 struct BatteryBulletDaemonMain {
     static func main() {
@@ -144,17 +199,25 @@ struct BatteryBulletDaemonMain {
         let controller = DaemonController(userMode: effectiveUserMode)
 
         let sleepWatcher = SleepWatcher(
-            onWillSleep: { controller.handleWillSleep() },
-            onDidWake: { controller.handleDidWake() }
+            onWillSleep: { autoreleasepool { controller.handleWillSleep() } },
+            onDidWake: { autoreleasepool { controller.handleDidWake() } }
         )
         controller.attachSleepWatcher(sleepWatcher)
         sleepWatcher.start()
 
         // Run initial hardware & policy evaluation before accepting IPC commands.
-        controller.tick(forceHardwareRefresh: true)
+        autoreleasepool {
+            controller.tick(forceHardwareRefresh: true)
+        }
+
+        let daemonLoop = AdaptiveDaemonLoop(controller: controller, baseInterval: options.intervalSeconds)
 
         let ipcServer = BatteryBulletIPCServer(socketPath: socketPath) { command in
-            controller.handleCommand(command)
+            autoreleasepool {
+                let response = controller.handleCommand(command)
+                daemonLoop.refreshScheduleAsync()
+                return response
+            }
         }
 
         do {
@@ -166,18 +229,7 @@ struct BatteryBulletDaemonMain {
             exit(1)
         }
 
-        // Control loop timer on a dedicated serial queue.
-        let loopQueue = DispatchQueue(label: "com.batterybullet.daemon.loop")
-        let timer = DispatchSource.makeTimerSource(queue: loopQueue)
-        timer.schedule(
-            deadline: .now() + options.intervalSeconds,
-            repeating: options.intervalSeconds,
-            leeway: .milliseconds(200)
-        )
-        timer.setEventHandler {
-            controller.tick()
-        }
-        timer.resume()
+        daemonLoop.start()
 
         // Graceful shutdown on SIGTERM / SIGINT.
         let shutdownQueue = DispatchQueue(label: "com.batterybullet.daemon.signals")
@@ -186,7 +238,7 @@ struct BatteryBulletDaemonMain {
             guard !didShutdown else { return }
             didShutdown = true
             DaemonLog.info("Received \(sigName); shutting down cleanly...")
-            timer.cancel()
+            daemonLoop.stop()
             ipcServer.stop()
             controller.shutdown(restoreNormalCharging: options.restoreOnExit)
             sleepWatcher.stop()
@@ -205,7 +257,7 @@ struct BatteryBulletDaemonMain {
         intSource.resume()
 
         // Keep references alive and run forever until signal exits.
-        withExtendedLifetime((controller, sleepWatcher, ipcServer, timer, termSource, intSource)) {
+        withExtendedLifetime((controller, sleepWatcher, ipcServer, daemonLoop, termSource, intSource)) {
             dispatchMain()
         }
     }

@@ -168,6 +168,13 @@ private func testLongevityStore(_ r: inout BBTestSuiteResult) {
     } catch {
         r.expect(false, "exportJSON threw unexpected error: \(error)")
     }
+
+    // Verify bounded 24h in-memory ring trims older-than-24h samples from RAM while preserving full disk history for >24h queries & export
+    let oldSnap = makeSnapshot(timestamp: Date().addingTimeInterval(-36 * 3600), soc: 70, fullMah: 6190, cycles: 19, tempC: 27.0)
+    reloaded.record(snapshot: oldSnap)
+    r.expect(reloaded.inMemorySampleCount() == 4, "In-memory 24h ring excludes 36h-old sample (count == \(reloaded.inMemorySampleCount()))")
+    r.expect(reloaded.recentSamples(hours: 24).count <= 4, "24h query serves compact in-memory ring")
+    r.expect(reloaded.recentSamples(hours: 48).count == 5, "48h query still recovers 36h-old sample from disk (got \(reloaded.recentSamples(hours: 48).count))")
 }
 
 // MARK: - 2. LongevityAnalyzer Tests

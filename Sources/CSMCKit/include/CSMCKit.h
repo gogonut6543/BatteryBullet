@@ -72,6 +72,7 @@ typedef struct {
 kern_return_t bb_smc_open(io_connect_t *conn);
 void bb_smc_close(io_connect_t conn);
 bool bb_smc_read_key(io_connect_t conn, const char *key4, BBSMCReadResult *out);
+bool bb_smc_read_key_with_info(io_connect_t conn, const char *key4, uint32_t dataSize, const char dataType[5], uint8_t dataAttributes, BBSMCReadResult *out);
 kern_return_t bb_smc_write_key(io_connect_t conn, const char *key4, const uint8_t *bytes, uint32_t size, int8_t *outResult);
 bool bb_smc_key_exists(io_connect_t conn, const char *key4, uint32_t *outSize, char outType[5], uint8_t *outAttr, int32_t *outKR);
 void bb_smc_probe_key(io_connect_t conn, const char *key4, BBSMCKeyProbe *out);

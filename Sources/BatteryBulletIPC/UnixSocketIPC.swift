@@ -425,15 +425,19 @@ public final class BatteryBulletIPCServer: @unchecked Sendable {
     }
 
     private func drainIncomingConnections(listenFD: Int32) {
-        while true {
-            let clientFD = Darwin.accept(listenFD, nil, nil)
-            if clientFD < 0 {
-                if errno == EINTR { continue }
-                break // EAGAIN / EWOULDBLOCK / EBADF
-            }
-            let commandHandler = self.handler
-            clientQueue.async {
-                Self.handleClientConnection(clientFD: clientFD, handler: commandHandler)
+        autoreleasepool {
+            while true {
+                let clientFD = Darwin.accept(listenFD, nil, nil)
+                if clientFD < 0 {
+                    if errno == EINTR { continue }
+                    break // EAGAIN / EWOULDBLOCK / EBADF
+                }
+                let commandHandler = self.handler
+                clientQueue.async {
+                    autoreleasepool {
+                        Self.handleClientConnection(clientFD: clientFD, handler: commandHandler)
+                    }
+                }
             }
         }
     }

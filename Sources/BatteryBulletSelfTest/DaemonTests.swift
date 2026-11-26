@@ -776,5 +776,132 @@ func runDaemonTests() -> BBTestSuiteResult {
         r.expect(nr2.action == .noChange, "autoRestoreOnAC=false leaves LPM on when reconnecting AC")
     }
 
+    // MARK: - 12. Adaptive Steady-State Daemon Cadence & CHLT Native-Limit Fast-Path
+    do {
+        // Steady states (holdingAtLimit, sailingDrifting, onBattery) relax to 8s w/ 1000ms leeway after 15s IPC quiet window
+        for steadyState in [DaemonControlState.holdingAtLimit, .sailingDrifting, .onBattery] {
+            let s = DaemonTickScheduler.schedule(
+                controlState: steadyState,
+                calibrationRunning: false,
+                activeDischargeEnabled: false,
+                fanOverrideActive: false,
+                secondsSinceLastIPC: 20.0,
+                baseInterval: 2.0
+            )
+            r.expect(s.isSteadyState == true && s.intervalSeconds == 8.0 && s.leewayMilliseconds == 1000,
+                     "\(steadyState.rawValue) relaxes to 8s steady cadence with 1s leeway")
+        }
+
+        // Active states stay at 2s w/ 200ms leeway
+        for activeState in [DaemonControlState.chargingToLimit, .toppingUp, .discharging, .calibrating, .heatPaused] {
+            let s = DaemonTickScheduler.schedule(
+                controlState: activeState,
+                calibrationRunning: false,
+                activeDischargeEnabled: false,
+                fanOverrideActive: false,
+                secondsSinceLastIPC: 60.0,
+                baseInterval: 2.0
+            )
+            r.expect(s.isSteadyState == false && s.intervalSeconds == 2.0 && s.leewayMilliseconds == 200,
+                     "\(activeState.rawValue) stays at 2s active cadence")
+        }
+
+        // Recent IPC command (< 15s) keeps even steady states responsive at 2s
+        let recentIPC = DaemonTickScheduler.schedule(
+            controlState: .holdingAtLimit,
+            calibrationRunning: false,
+            activeDischargeEnabled: false,
+            fanOverrideActive: false,
+            secondsSinceLastIPC: 5.0,
+            baseInterval: 2.0
+        )
+        r.expect(recentIPC.isSteadyState == false && recentIPC.intervalSeconds == 2.0,
+                 "Within 15s of IPC command stays at 2s active cadence")
+
+        // Active Cool-Charge fan override keeps daemon at 2s even when holdingAtLimit
+        let fanActive = DaemonTickScheduler.schedule(
+            controlState: .holdingAtLimit,
+            calibrationRunning: false,
+            activeDischargeEnabled: false,
+            fanOverrideActive: true,
+            secondsSinceLastIPC: 120.0,
+            baseInterval: 2.0
+        )
+        r.expect(fanActive.isSteadyState == false && fanActive.intervalSeconds == 2.0,
+                 "Active Cool-Charge fan override keeps daemon at 2s cadence")
+
+        // CHLT fast-path skips pmset/nativeLimit.apply when periodic refresh sees matching SMC CHLT
+        r.expect(
+            DaemonTickScheduler.shouldApplyNativeLimit(
+                desiredTarget: 80,
+                lastAppliedTarget: 80,
+                hardwareCHLT: 80,
+                explicitForce: false,
+                periodicRefresh: true
+            ) == false,
+            "Periodic nativeLimit refresh skips apply when SMC CHLT already matches target 80%"
+        )
+
+        // Periodic refresh DOES re-apply if macOS drifted CHLT away from target
+        r.expect(
+            DaemonTickScheduler.shouldApplyNativeLimit(
+                desiredTarget: 80,
+                lastAppliedTarget: 80,
+                hardwareCHLT: 100,
+                explicitForce: false,
+                periodicRefresh: true
+            ) == true,
+            "Periodic nativeLimit refresh re-applies when SMC CHLT drifted from 80% to 100%"
+        )
+
+        // Explicit force (IPC / wake / startup) always applies
+        r.expect(
+            DaemonTickScheduler.shouldApplyNativeLimit(
+                desiredTarget: 80,
+                lastAppliedTarget: 80,
+                hardwareCHLT: 80,
+                explicitForce: true,
+                periodicRefresh: false
+            ) == true,
+            "Explicit force always applies nativeLimit"
+        )
+
+        // Target change always applies
+        r.expect(
+            DaemonTickScheduler.shouldApplyNativeLimit(
+                desiredTarget: 85,
+                lastAppliedTarget: 80,
+                hardwareCHLT: 80,
+                explicitForce: false,
+                periodicRefresh: false
+            ) == true,
+            "Changed target always applies nativeLimit"
+        )
+
+        // Target 100% with absent CHLT skips periodic apply
+        r.expect(
+            DaemonTickScheduler.shouldApplyNativeLimit(
+                desiredTarget: 100,
+                lastAppliedTarget: 100,
+                hardwareCHLT: nil,
+                explicitForce: false,
+                periodicRefresh: true
+            ) == false,
+            "Periodic refresh skips apply for unlimited target=100% when CHLT is nil"
+        )
+
+        // Non-periodic unchanged tick never applies
+        r.expect(
+            DaemonTickScheduler.shouldApplyNativeLimit(
+                desiredTarget: 80,
+                lastAppliedTarget: 80,
+                hardwareCHLT: nil,
+                explicitForce: false,
+                periodicRefresh: false
+            ) == false,
+            "Normal unchanged tick skips nativeLimit apply"
+        )
+    }
+
     return r
 }

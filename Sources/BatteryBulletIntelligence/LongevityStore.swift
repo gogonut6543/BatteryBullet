@@ -2,7 +2,7 @@ import Foundation
 import BatteryBulletCore
 
 /// Persistent telemetry history, daily health rollups, calibration log, and CSV/JSON exporter.
-/// Thread-safe and ring-managed to keep disk usage compact (30-day rolling JSONL window).
+/// Thread-safe, zero-reparse in-memory 24h ring buffer paired with compact 30-day disk JSONL.
 public final class LongevityStore: @unchecked Sendable {
     private let directory: URL
     private let historyURL: URL
@@ -10,14 +10,38 @@ public final class LongevityStore: @unchecked Sendable {
     private let calibrationsURL: URL
     private let minSampleInterval: TimeInterval
     private let retentionDays: Int = 30
-    private let maxRetainedSamples: Int = 50_000
+    private let inMemoryRetentionHours: Int = 24
+    private let maxInMemorySamples: Int = 3_000
+    private let maxDiskRetainedSamples: Int = 50_000
     private let compactEveryNWrites: Int = 120
 
     private let lock = NSLock()
-    private var cachedSamples: [HistorySample]?
+    private var inMemorySamples: [HistorySample]?
     private var cachedDailies: [String: DailyHealthSummary]?
     private var cachedCalibrations: [CalibrationRecord]?
     private var writesSinceCompact: Int = 0
+    private var diskHasOlderSamples: Bool = false
+
+    // Reusable encoders/decoders guarded by `lock` to avoid per-tick allocations
+    private let compactEncoder: JSONEncoder = {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        enc.outputFormatting = [.sortedKeys]
+        return enc
+    }()
+
+    private let prettyEncoder: JSONEncoder = {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return enc
+    }()
+
+    private let decoder: JSONDecoder = {
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        return dec
+    }()
 
     private static let dateKeyFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -74,61 +98,87 @@ public final class LongevityStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        ensureDirectoryExists()
-        loadCachesIfNeededLocked()
+        autoreleasepool {
+            ensureDirectoryExists()
+            loadCachesIfNeededLocked()
 
-        var samples = cachedSamples ?? []
+            var samples = inMemorySamples ?? []
 
-        // Throttle high-frequency unchanged readings to prevent disk bloat,
-        // while immediately recording meaningful state transitions.
-        if !force, let last = samples.last {
-            let elapsed = abs(sample.timestamp.timeIntervalSince(last.timestamp))
-            let unchangedState =
-                sample.stateOfCharge == last.stateOfCharge &&
-                sample.isExternalConnected == last.isExternalConnected &&
-                sample.isCharging == last.isCharging &&
-                abs(sample.batteryTempC - last.batteryTempC) < 0.5 &&
-                abs(sample.wallWatts - last.wallWatts) < 2.5 &&
-                abs(sample.systemWatts - last.systemWatts) < 2.5 &&
-                sample.cycleCount == last.cycleCount &&
-                sample.fullChargeCapacityMah == last.fullChargeCapacityMah
+            // Throttle high-frequency unchanged readings to prevent disk bloat,
+            // while immediately recording meaningful state transitions.
+            if !force, let last = samples.last {
+                let elapsed = abs(sample.timestamp.timeIntervalSince(last.timestamp))
+                let unchangedState =
+                    sample.stateOfCharge == last.stateOfCharge &&
+                    sample.isExternalConnected == last.isExternalConnected &&
+                    sample.isCharging == last.isCharging &&
+                    abs(sample.batteryTempC - last.batteryTempC) < 0.5 &&
+                    abs(sample.wallWatts - last.wallWatts) < 2.5 &&
+                    abs(sample.systemWatts - last.systemWatts) < 2.5 &&
+                    sample.cycleCount == last.cycleCount &&
+                    sample.fullChargeCapacityMah == last.fullChargeCapacityMah
 
-            if elapsed < minSampleInterval && unchangedState {
-                return
+                if elapsed < minSampleInterval && unchangedState {
+                    return
+                }
             }
-        }
 
-        // Maintain chronological order
-        if let last = samples.last, sample.timestamp < last.timestamp {
-            samples.append(sample)
-            samples.sort { $0.timestamp < $1.timestamp }
-            cachedSamples = samples
-            rewriteHistoryLocked(samples)
-        } else {
-            samples.append(sample)
-            cachedSamples = samples
-            appendSampleToJSONLLocked(sample)
-        }
+            // Maintain chronological order in the 24h in-memory ring and append incrementally to disk
+            if let last = samples.last, sample.timestamp < last.timestamp {
+                samples.append(sample)
+                samples.sort { $0.timestamp < $1.timestamp }
+                inMemorySamples = trimInMemoryLocked(samples, referenceDate: max(Date(), sample.timestamp))
+                if diskHasOlderSamples {
+                    var full = readAllDiskSamplesLocked()
+                    full.append(sample)
+                    full.sort { $0.timestamp < $1.timestamp }
+                    rewriteHistoryLocked(full)
+                } else {
+                    rewriteHistoryLocked(samples)
+                }
+            } else {
+                samples.append(sample)
+                inMemorySamples = trimInMemoryLocked(samples, referenceDate: max(Date(), sample.timestamp))
+                appendSampleToJSONLLocked(sample)
+            }
 
-        writesSinceCompact += 1
-        if writesSinceCompact >= compactEveryNWrites || samples.count > maxRetainedSamples {
-            compactHistoryLocked(referenceDate: max(Date(), sample.timestamp))
-            writesSinceCompact = 0
-        }
+            writesSinceCompact += 1
+            if writesSinceCompact >= compactEveryNWrites {
+                compactHistoryLocked(referenceDate: max(Date(), sample.timestamp))
+                writesSinceCompact = 0
+            }
 
-        recomputeDailySummaryLocked(for: sample.timestamp)
-        persistDailiesLocked()
+            recomputeDailySummaryLocked(for: sample.timestamp)
+            persistDailiesLocked()
+        }
     }
 
+    /// Returns recent samples. Requests <= 24h are served strictly from the in-memory ring buffer
+    /// (zero disk I/O, zero JSON re-parsing). Longer ranges decode from disk on demand.
     public func recentSamples(hours: Int = 24) -> [HistorySample] {
         lock.lock()
         defer { lock.unlock() }
 
         loadCachesIfNeededLocked()
-        let samples = cachedSamples ?? []
         let clampedHours = max(1, hours)
         let cutoff = Date().addingTimeInterval(-Double(clampedHours) * 3600.0)
-        return samples.filter { $0.timestamp >= cutoff }
+
+        if clampedHours <= inMemoryRetentionHours || !diskHasOlderSamples {
+            let mem = inMemorySamples ?? []
+            return mem.filter { $0.timestamp >= cutoff }
+        }
+
+        return autoreleasepool {
+            readAllDiskSamplesLocked().filter { $0.timestamp >= cutoff }
+        }
+    }
+
+    /// Current number of samples held in RAM (for diagnostics and memory-cap verification).
+    public func inMemorySampleCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        loadCachesIfNeededLocked()
+        return inMemorySamples?.count ?? 0
     }
 
     public func dailySummaries(days: Int = 30) -> [DailyHealthSummary] {
@@ -172,56 +222,59 @@ public final class LongevityStore: @unchecked Sendable {
     }
 
     public func exportCSV(to url: URL) throws {
-        lock.lock()
-        loadCachesIfNeededLocked()
-        let samples = cachedSamples ?? []
-        lock.unlock()
-
-        var lines: [String] = []
-        lines.reserveCapacity(samples.count + 1)
-        lines.append(
-            "timestamp,state_of_charge,wall_watts,system_watts,battery_watts,battery_temp_c,full_charge_mah,design_capacity_mah,health_percent,cycle_count,cell_imbalance_mv,external_connected,charging"
-        )
-
-        for s in samples {
-            let ts = Self.isoFormatter.string(from: s.timestamp)
-            let healthPct = s.designCapacityMah > 0
-                ? (Double(s.fullChargeCapacityMah) / Double(s.designCapacityMah)) * 100.0
-                : 100.0
-            let row = String(
-                format: "%@,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%.2f,%d,%d,%@,%@",
-                ts,
-                s.stateOfCharge,
-                s.wallWatts,
-                s.systemWatts,
-                s.batteryWatts,
-                s.batteryTempC,
-                s.fullChargeCapacityMah,
-                s.designCapacityMah,
-                healthPct,
-                s.cycleCount,
-                s.cellImbalanceMv,
-                s.isExternalConnected ? "true" : "false",
-                s.isCharging ? "true" : "false"
-            )
-            lines.append(row)
+        let samples: [HistorySample] = lock.withLock {
+            loadCachesIfNeededLocked()
+            return diskHasOlderSamples ? readAllDiskSamplesLocked() : (inMemorySamples ?? [])
         }
 
-        let csvText = lines.joined(separator: "\n") + "\n"
-        try FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try csvText.write(to: url, atomically: true, encoding: .utf8)
+        try autoreleasepool {
+            var lines: [String] = []
+            lines.reserveCapacity(samples.count + 1)
+            lines.append(
+                "timestamp,state_of_charge,wall_watts,system_watts,battery_watts,battery_temp_c,full_charge_mah,design_capacity_mah,health_percent,cycle_count,cell_imbalance_mv,external_connected,charging"
+            )
+
+            for s in samples {
+                let ts = Self.isoFormatter.string(from: s.timestamp)
+                let healthPct = s.designCapacityMah > 0
+                    ? (Double(s.fullChargeCapacityMah) / Double(s.designCapacityMah)) * 100.0
+                    : 100.0
+                let row = String(
+                    format: "%@,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%.2f,%d,%d,%@,%@",
+                    ts,
+                    s.stateOfCharge,
+                    s.wallWatts,
+                    s.systemWatts,
+                    s.batteryWatts,
+                    s.batteryTempC,
+                    s.fullChargeCapacityMah,
+                    s.designCapacityMah,
+                    healthPct,
+                    s.cycleCount,
+                    s.cellImbalanceMv,
+                    s.isExternalConnected ? "true" : "false",
+                    s.isCharging ? "true" : "false"
+                )
+                lines.append(row)
+            }
+
+            let csvText = lines.joined(separator: "\n") + "\n"
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try csvText.write(to: url, atomically: true, encoding: .utf8)
+        }
     }
 
     public func exportJSON(to url: URL) throws {
-        lock.lock()
-        loadCachesIfNeededLocked()
-        let samples = cachedSamples ?? []
-        let dailies = (cachedDailies ?? [:]).values.sorted { $0.dateKey < $1.dateKey }
-        let calibrations = (cachedCalibrations ?? []).sorted { $0.completedAt > $1.completedAt }
-        lock.unlock()
+        let (samples, dailies, calibrations): ([HistorySample], [DailyHealthSummary], [CalibrationRecord]) = lock.withLock {
+            loadCachesIfNeededLocked()
+            let allSamples = diskHasOlderSamples ? readAllDiskSamplesLocked() : (inMemorySamples ?? [])
+            let allDailies = (cachedDailies ?? [:]).values.sorted { $0.dateKey < $1.dateKey }
+            let allCals = (cachedCalibrations ?? []).sorted { $0.completedAt > $1.completedAt }
+            return (allSamples, allDailies, allCals)
+        }
 
         struct ExportBundle: Codable {
             let schemaVersion: Int
@@ -243,7 +296,9 @@ public final class LongevityStore: @unchecked Sendable {
             calibrations: calibrations
         )
 
-        let encoder = Self.makeEncoder(pretty: true)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(bundle)
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
@@ -254,43 +309,25 @@ public final class LongevityStore: @unchecked Sendable {
 
     // MARK: - Internal Helpers
 
-    private static func makeEncoder(pretty: Bool = false) -> JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        if pretty {
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        } else {
-            encoder.outputFormatting = [.sortedKeys]
-        }
-        return encoder
-    }
-
-    private static func makeDecoder() -> JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
-    }
-
     private func ensureDirectoryExists() {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
     private func loadCachesIfNeededLocked() {
-        let decoder = Self.makeDecoder()
-
-        if cachedSamples == nil {
-            var loaded: [HistorySample] = []
-            if let data = try? Data(contentsOf: historyURL),
-               let content = String(data: data, encoding: .utf8) {
-                for line in content.split(whereSeparator: \.isNewline) where !line.isEmpty {
-                    if let lineData = line.data(using: .utf8),
-                       let sample = try? decoder.decode(HistorySample.self, from: lineData) {
-                        loaded.append(sample)
-                    }
+        if inMemorySamples == nil {
+            autoreleasepool {
+                let allDisk = readAllDiskSamplesLocked()
+                let cutoff = Date().addingTimeInterval(-Double(inMemoryRetentionHours) * 3600.0)
+                let recent = allDisk.filter { $0.timestamp >= cutoff }
+                if recent.count < allDisk.count || recent.count > maxInMemorySamples {
+                    diskHasOlderSamples = true
+                }
+                if recent.count > maxInMemorySamples {
+                    inMemorySamples = Array(recent.suffix(maxInMemorySamples))
+                } else {
+                    inMemorySamples = recent
                 }
             }
-            loaded.sort { $0.timestamp < $1.timestamp }
-            cachedSamples = loaded
         }
 
         if cachedDailies == nil {
@@ -314,9 +351,43 @@ public final class LongevityStore: @unchecked Sendable {
         }
     }
 
+    private func trimInMemoryLocked(_ samples: [HistorySample], referenceDate: Date) -> [HistorySample] {
+        let cutoff = referenceDate.addingTimeInterval(-Double(inMemoryRetentionHours) * 3600.0)
+        var filtered = samples
+        if let firstValidIdx = filtered.firstIndex(where: { $0.timestamp >= cutoff }) {
+            if firstValidIdx > 0 {
+                diskHasOlderSamples = true
+                filtered.removeFirst(firstValidIdx)
+            }
+        } else if !filtered.isEmpty {
+            diskHasOlderSamples = true
+            filtered.removeAll(keepingCapacity: false)
+        }
+        if filtered.count > maxInMemorySamples {
+            diskHasOlderSamples = true
+            filtered = Array(filtered.suffix(maxInMemorySamples))
+        }
+        return filtered
+    }
+
+    private func readAllDiskSamplesLocked() -> [HistorySample] {
+        var loaded: [HistorySample] = []
+        guard let data = try? Data(contentsOf: historyURL),
+              let content = String(data: data, encoding: .utf8) else {
+            return loaded
+        }
+        for line in content.split(whereSeparator: \.isNewline) where !line.isEmpty {
+            if let lineData = line.data(using: .utf8),
+               let sample = try? decoder.decode(HistorySample.self, from: lineData) {
+                loaded.append(sample)
+            }
+        }
+        loaded.sort { $0.timestamp < $1.timestamp }
+        return loaded
+    }
+
     private func appendSampleToJSONLLocked(_ sample: HistorySample) {
-        let encoder = Self.makeEncoder(pretty: false)
-        guard var data = try? encoder.encode(sample) else { return }
+        guard var data = try? compactEncoder.encode(sample) else { return }
         data.append(0x0A) // '\n'
 
         if FileManager.default.fileExists(atPath: historyURL.path),
@@ -326,7 +397,7 @@ public final class LongevityStore: @unchecked Sendable {
                 try handle.seekToEnd()
                 try handle.write(contentsOf: data)
             } catch {
-                rewriteHistoryLocked(cachedSamples ?? [])
+                rewriteHistoryLocked(readAllDiskSamplesLocked())
             }
         } else {
             try? data.write(to: historyURL, options: .atomic)
@@ -334,11 +405,10 @@ public final class LongevityStore: @unchecked Sendable {
     }
 
     private func rewriteHistoryLocked(_ samples: [HistorySample]) {
-        let encoder = Self.makeEncoder(pretty: false)
         var out = Data()
         out.reserveCapacity(samples.count * 220)
         for s in samples {
-            if let encoded = try? encoder.encode(s) {
+            if let encoded = try? compactEncoder.encode(s) {
                 out.append(encoded)
                 out.append(0x0A)
             }
@@ -347,20 +417,33 @@ public final class LongevityStore: @unchecked Sendable {
     }
 
     private func compactHistoryLocked(referenceDate: Date) {
-        guard var samples = cachedSamples else { return }
-        let cutoff = referenceDate.addingTimeInterval(-Double(retentionDays) * 86400.0)
-        samples = samples.filter { $0.timestamp >= cutoff }
-        if samples.count > maxRetainedSamples {
-            samples = Array(samples.suffix(maxRetainedSamples))
+        autoreleasepool {
+            let cutoff = referenceDate.addingTimeInterval(-Double(retentionDays) * 86400.0)
+            var all = readAllDiskSamplesLocked().filter { $0.timestamp >= cutoff }
+            if all.count > maxDiskRetainedSamples {
+                all = Array(all.suffix(maxDiskRetainedSamples))
+            }
+            rewriteHistoryLocked(all)
+            let memCutoff = referenceDate.addingTimeInterval(-Double(inMemoryRetentionHours) * 3600.0)
+            let recent = all.filter { $0.timestamp >= memCutoff }
+            diskHasOlderSamples = recent.count < all.count || recent.count > maxInMemorySamples
+            inMemorySamples = recent.count > maxInMemorySamples ? Array(recent.suffix(maxInMemorySamples)) : recent
         }
-        cachedSamples = samples
-        rewriteHistoryLocked(samples)
     }
 
     private func recomputeDailySummaryLocked(for timestamp: Date) {
         let key = Self.dateKeyFormatter.string(from: timestamp)
-        let samples = (cachedSamples ?? []).filter {
+        let memSamples = (inMemorySamples ?? []).filter {
             Self.dateKeyFormatter.string(from: $0.timestamp) == key
+        }
+        // Only fall back to disk scan if today's day spans beyond in-memory retention
+        let samples: [HistorySample]
+        if !memSamples.isEmpty || !diskHasOlderSamples {
+            samples = memSamples
+        } else {
+            samples = readAllDiskSamplesLocked().filter {
+                Self.dateKeyFormatter.string(from: $0.timestamp) == key
+            }
         }
         guard !samples.isEmpty else { return }
 
@@ -415,7 +498,6 @@ public final class LongevityStore: @unchecked Sendable {
             let b = sortedSamples[idx + 1]
             let rawMinutes = b.timestamp.timeIntervalSince(a.timestamp) / 60.0
             guard rawMinutes > 0 else { continue }
-            // Cap sleep gaps (> 60 min) to 5 min max credit to prevent sleeping Mac distortion.
             let dt = rawMinutes > 60.0 ? 5.0 : rawMinutes
 
             let aHigh = a.stateOfCharge > 85
@@ -440,16 +522,14 @@ public final class LongevityStore: @unchecked Sendable {
 
     private func persistDailiesLocked() {
         let list = (cachedDailies ?? [:]).values.sorted { $0.dateKey < $1.dateKey }
-        let encoder = Self.makeEncoder(pretty: true)
-        if let data = try? encoder.encode(list) {
+        if let data = try? prettyEncoder.encode(list) {
             try? data.write(to: dailiesURL, options: .atomic)
         }
     }
 
     private func persistCalibrationsLocked() {
         let list = (cachedCalibrations ?? []).sorted { $0.completedAt > $1.completedAt }
-        let encoder = Self.makeEncoder(pretty: true)
-        if let data = try? encoder.encode(list) {
+        if let data = try? prettyEncoder.encode(list) {
             try? data.write(to: calibrationsURL, options: .atomic)
         }
     }
