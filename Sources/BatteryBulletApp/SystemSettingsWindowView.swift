@@ -102,6 +102,10 @@ public struct SystemSettingsWindowView: View {
                     PaneDeck(panes: SystemSettingsPane.allCases, selection: selectedPane) { pane in
                         SystemSettingsPaneContent(pane: pane, vm: vm)
                     }
+                    // The deck reaches up behind the title bar, as the form did when it was placed
+                    // here directly, so a pane scrolls beneath the bar and the bar draws its
+                    // separator. Each pane insets its own content by the height of the bar.
+                    .ignoresSafeArea(.container, edges: .top)
                     .navigationTitle(selectedPane.title)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
