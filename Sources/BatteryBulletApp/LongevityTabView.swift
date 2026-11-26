@@ -1,8 +1,7 @@
 import SwiftUI
-import Charts
 import BatteryBulletCore
 
-/// Dashboard Tab 4: Longevity Score & Grade, Capacity Bars, Swift Charts Health/Thermal Trend,
+/// Dashboard Tab 4: Longevity Score & Grade, Capacity Bars, Health/Thermal Trend charts,
 /// Pack DC Internal Resistance (mΩ), Stress Audit, Cycle-to-80% Projection, Recommendations & Export
 public struct LongevityTabView: View {
     @ObservedObject public var vm: BatteryBulletViewModel
@@ -32,7 +31,7 @@ public struct LongevityTabView: View {
                         .frame(maxWidth: .infinity)
                 }
 
-                // 2. Health & Thermal Trend Chart (Swift Charts)
+                // 2. Health & Thermal Trend Chart
                 healthAndThermalTrendCard
 
                 // 3. Pack DC Internal Resistance (mΩ) + Cycle-to-80% Projection
@@ -190,7 +189,7 @@ public struct LongevityTabView: View {
         }
     }
 
-    // MARK: - 3. Swift Charts Health & Thermal Trend
+    // MARK: - 3. Health & Thermal Trend
 
     private var healthAndThermalTrendCard: some View {
         let dailies = vm.dailySummaries
@@ -214,171 +213,90 @@ public struct LongevityTabView: View {
                 }
 
                 HStack(spacing: 16) {
-                    Chart {
-                        if dailies.count == 1, let only = dailies.first {
-                            RuleMark(y: .value("Baseline Health", only.healthPercent))
-                                .foregroundStyle(BBColors.bypassEmerald.opacity(0.65))
-                                .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
-                                .annotation(position: .top, alignment: .trailing) {
-                                    Text(String(format: "TODAY BASELINE %.1f%%", only.healthPercent))
-                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(BBColors.bypassEmerald)
-                                }
-
-                            PointMark(
-                                x: .value("Date", only.date),
-                                y: .value("Health", only.healthPercent)
+                    BBLineChart(
+                        series: [
+                            BBChartSeries(
+                                id: "health",
+                                values: dailies.map(\.healthPercent),
+                                color: BBColors.bypassEmerald,
+                                lineWidth: 2,
+                                areaOpacity: 0.25,
+                                areaBottomOpacity: 0.02
                             )
-                            .foregroundStyle(BBColors.bypassEmerald)
-                            .symbolSize(95)
-                        } else {
-                            ForEach(dailies) { item in
-                                AreaMark(
-                                    x: .value("Date", item.date),
-                                    yStart: .value("Base", minHealth),
-                                    yEnd: .value("Health", item.healthPercent)
+                        ],
+                        rules: dailies.count == 1
+                            ? [
+                                BBChartRule(
+                                    id: "baseline",
+                                    value: dailies[0].healthPercent,
+                                    color: BBColors.bypassEmerald.opacity(0.65),
+                                    lineWidth: 1.5,
+                                    label: String(format: "TODAY BASELINE %.1f%%", dailies[0].healthPercent)
                                 )
-                                .foregroundStyle(
-                                    LinearGradient(
-                                        colors: [BBColors.bypassEmerald.opacity(0.25), BBColors.bypassEmerald.opacity(0.02)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                                .interpolationMethod(.catmullRom)
-
-                                LineMark(
-                                    x: .value("Date", item.date),
-                                    y: .value("Health", item.healthPercent)
-                                )
-                                .foregroundStyle(BBColors.bypassEmerald)
-                                .lineStyle(StrokeStyle(lineWidth: 2))
-                                .interpolationMethod(.catmullRom)
-                            }
-                        }
-                    }
-                    .chartYScale(domain: minHealth...maxHealth)
-                    .chartYAxis {
-                        AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
-                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3])).foregroundStyle(BBColors.hairline)
-                            AxisValueLabel {
-                                if let v = value.as(Double.self) {
-                                    Text(String(format: "%.0f%%", v))
-                                        .font(.system(size: 9, design: .monospaced))
-                                        .foregroundStyle(BBColors.textTertiary)
-                                }
-                            }
-                        }
-                    }
-                    .chartXAxis {
-                        if dailies.count > 1 {
-                            AxisMarks(values: .automatic(desiredCount: 4)) { _ in
-                                AxisValueLabel(format: .dateTime.month(.abbreviated).day())
-                                    .font(.system(size: 9, design: .monospaced))
-                            }
-                        }
-                    }
+                            ]
+                            : [],
+                        yDomain: minHealth...maxHealth,
+                        xLabels: BBChartMath.dateLabels(dailies.map(\.date), count: 4),
+                        style: .studio,
+                        yLabel: { String(format: "%.0f%%", $0) }
+                    )
                     .frame(height: 138)
                     .clipped()
 
-                    Chart {
-                        if dailies.count == 1, let only = dailies.first {
-                            RuleMark(y: .value("Heat Guard", vm.policy.heatProtection.maxTempC))
-                                .foregroundStyle(BBColors.alertCrimson.opacity(0.55))
-                                .lineStyle(StrokeStyle(lineWidth: 1.1, dash: [4, 3]))
-                                .annotation(position: .top, alignment: .trailing) {
-                                    Text("HEAT GUARD \(Int(vm.policy.heatProtection.maxTempC))°C")
-                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(BBColors.alertCrimson)
-                                }
-
-                            BarMark(
-                                x: .value("Metric", "Avg Temp"),
-                                yStart: .value("Floor", 18.0),
-                                yEnd: .value("Temp", max(18.5, only.avgTempC)),
-                                width: .fixed(46)
-                            )
-                            .foregroundStyle(
-                                LinearGradient(
-                                    colors: [BBColors.thermalAmber, BBColors.thermalAmber.opacity(0.65)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
+                    if dailies.count == 1, let only = dailies.first {
+                        BBBarChart(
+                            bars: [
+                                BBChartBar(
+                                    id: "average",
+                                    label: "Avg Temp",
+                                    value: max(18.5, only.avgTempC),
+                                    valueLabel: BBFormat.tempC(only.avgTempC),
+                                    color: BBColors.thermalAmber
+                                ),
+                                BBChartBar(
+                                    id: "peak",
+                                    label: "Peak Temp",
+                                    value: max(18.5, only.peakTempC),
+                                    valueLabel: BBFormat.tempC(only.peakTempC),
+                                    color: BBColors.signalOrange
                                 )
-                            )
-                            .cornerRadius(5)
-                            .annotation(position: .top) {
-                                Text(BBFormat.tempC(only.avgTempC))
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(BBColors.thermalAmber)
-                            }
-
-                            BarMark(
-                                x: .value("Metric", "Peak Temp"),
-                                yStart: .value("Floor", 18.0),
-                                yEnd: .value("Temp", max(18.5, only.peakTempC)),
-                                width: .fixed(46)
-                            )
-                            .foregroundStyle(
-                                LinearGradient(
-                                    colors: [BBColors.signalOrange, BBColors.signalOrange.opacity(0.65)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
+                            ],
+                            floor: 18.0,
+                            yDomain: 18...45,
+                            rules: [
+                                BBChartRule(
+                                    id: "heatGuard",
+                                    value: vm.policy.heatProtection.maxTempC,
+                                    color: BBColors.alertCrimson.opacity(0.55),
+                                    lineWidth: 1.1,
+                                    label: "HEAT GUARD \(Int(vm.policy.heatProtection.maxTempC))°C"
                                 )
-                            )
-                            .cornerRadius(5)
-                            .annotation(position: .top) {
-                                Text(BBFormat.tempC(only.peakTempC))
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(BBColors.signalOrange)
-                            }
-                        } else {
-                            ForEach(dailies) { item in
-                                BarMark(
-                                    x: .value("Date", item.date, unit: .day),
-                                    yStart: .value("Avg", item.avgTempC),
-                                    yEnd: .value("Peak", item.peakTempC)
+                            ],
+                            style: .studio,
+                            yLabel: { String(format: "%.0f°", $0) }
+                        )
+                        .frame(height: 138)
+                        .clipped()
+                    } else {
+                        BBLineChart(
+                            series: [
+                                BBChartSeries(
+                                    id: "averageTemperature",
+                                    values: dailies.map(\.avgTempC),
+                                    color: BBColors.thermalAmber,
+                                    lineWidth: 2
                                 )
-                                .foregroundStyle(BBColors.signalOrange.opacity(0.32))
-                                .cornerRadius(2)
-
-                                LineMark(
-                                    x: .value("Date", item.date),
-                                    y: .value("Avg Temp", item.avgTempC)
-                                )
-                                .foregroundStyle(BBColors.thermalAmber)
-                                .lineStyle(StrokeStyle(lineWidth: 2))
-                                .interpolationMethod(.catmullRom)
-                            }
-                        }
+                            ],
+                            rangeBars: dailies.map { BBChartRangeBar(low: $0.avgTempC, high: $0.peakTempC) },
+                            rangeBarColor: BBColors.signalOrange.opacity(0.32),
+                            yDomain: 18...45,
+                            xLabels: BBChartMath.dateLabels(dailies.map(\.date), count: 4),
+                            style: .studio,
+                            yLabel: { String(format: "%.0f°", $0) }
+                        )
+                        .frame(height: 138)
+                        .clipped()
                     }
-                    .chartYScale(domain: 18...45)
-                    .chartYAxis {
-                        AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
-                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3])).foregroundStyle(BBColors.hairline)
-                            AxisValueLabel {
-                                if let v = value.as(Double.self) {
-                                    Text(String(format: "%.0f°", v))
-                                        .font(.system(size: 9, design: .monospaced))
-                                        .foregroundStyle(BBColors.textTertiary)
-                                }
-                            }
-                        }
-                    }
-                    .chartXAxis {
-                        if dailies.count > 1 {
-                            AxisMarks(values: .automatic(desiredCount: 4)) { _ in
-                                AxisValueLabel(format: .dateTime.month(.abbreviated).day())
-                                    .font(.system(size: 9, design: .monospaced))
-                            }
-                        } else {
-                            AxisMarks { _ in
-                                AxisValueLabel()
-                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            }
-                        }
-                    }
-                    .frame(height: 138)
-                    .clipped()
                 }
             }
         }
@@ -437,43 +355,28 @@ public struct LongevityTabView: View {
                     .frame(width: 175, alignment: .leading)
 
                     if samples.count >= 2 {
-                        Chart(Array(samples.enumerated()), id: \.offset) { idx, pt in
-                            AreaMark(
-                                x: .value("Sample", idx),
-                                yStart: .value("Floor", minVal),
-                                yEnd: .value("mΩ", pt.milliohms)
-                            )
-                            .foregroundStyle(
-                                LinearGradient(
-                                    colors: [BBColors.voltageCyan.opacity(0.26), BBColors.voltageCyan.opacity(0.02)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
+                        BBLineChart(
+                            series: [
+                                BBChartSeries(
+                                    id: "resistance",
+                                    values: samples.map(\.milliohms),
+                                    color: BBColors.voltageCyan,
+                                    lineWidth: 2,
+                                    areaOpacity: 0.26,
+                                    areaBottomOpacity: 0.02
                                 )
-                            )
-                            .interpolationMethod(.catmullRom)
-
-                            LineMark(
-                                x: .value("Sample", idx),
-                                y: .value("mΩ", pt.milliohms)
-                            )
-                            .foregroundStyle(BBColors.voltageCyan)
-                            .lineStyle(StrokeStyle(lineWidth: 2))
-                            .interpolationMethod(.catmullRom)
-                        }
-                        .chartYScale(domain: minVal...maxVal)
-                        .chartXAxis(.hidden)
-                        .chartYAxis {
-                            AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { value in
-                                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3])).foregroundStyle(BBColors.hairline)
-                                AxisValueLabel {
-                                    if let v = value.as(Double.self) {
-                                        Text(String(format: "%.0f", v))
-                                            .font(.system(size: 8.5, design: .monospaced))
-                                            .foregroundStyle(BBColors.textTertiary)
-                                    }
-                                }
-                            }
-                        }
+                            ],
+                            yDomain: minVal...maxVal,
+                            desiredTicks: 3,
+                            style: BBChartStyle(
+                                labelFont: .system(size: 8.5, design: .monospaced),
+                                labelColor: BBColors.textTertiary,
+                                gridColor: BBColors.hairline,
+                                gridDash: [2, 3],
+                                yAxisTrailing: true
+                            ),
+                            yLabel: { String(format: "%.0f", $0) }
+                        )
                         .frame(height: 76)
                         .clipped()
                     } else {

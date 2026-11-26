@@ -1,5 +1,4 @@
 import SwiftUI
-import Charts
 import BatteryBulletCore
 import BatteryBulletIntelligence
 
@@ -641,79 +640,40 @@ private struct SystemPowerUsagePane: View {
                     }
 
                     if chartMode == .power {
-                        Chart(vm.liveSeries) { pt in
-                            AreaMark(
-                                x: .value("Time", pt.index),
-                                y: .value("System", pt.systemWatts)
-                            )
-                            .foregroundStyle(Color.accentColor.opacity(0.14))
-                            .interpolationMethod(.catmullRom)
-
-                            LineMark(
-                                x: .value("Time", pt.index),
-                                y: .value("System", pt.systemWatts)
-                            )
-                            .foregroundStyle(Color.accentColor)
-                            .lineStyle(StrokeStyle(lineWidth: 1.75))
-                            .interpolationMethod(.catmullRom)
-
-                            LineMark(
-                                x: .value("Time", pt.index),
-                                y: .value("Adapter", pt.wallWatts),
-                                series: .value("Series", "Adapter")
-                            )
-                            .foregroundStyle(Color.green.opacity(0.75))
-                            .lineStyle(StrokeStyle(lineWidth: 1.25, dash: [3, 3]))
-                            .interpolationMethod(.catmullRom)
-                        }
-                        .chartXAxis(.hidden)
-                        .chartYAxis {
-                            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { val in
-                                AxisGridLine()
-                                AxisValueLabel {
-                                    if let v = val.as(Double.self) {
-                                        Text(String(format: "%.0f W", v))
-                                            .font(.caption2)
-                                            .monospacedDigit()
-                                    }
-                                }
-                            }
-                        }
+                        BBLineChart(
+                            series: [
+                                BBChartSeries(
+                                    id: "system",
+                                    values: vm.liveSeries.map(\.systemWatts),
+                                    color: .accentColor,
+                                    areaOpacity: 0.14
+                                ),
+                                BBChartSeries(
+                                    id: "adapter",
+                                    values: vm.liveSeries.map(\.wallWatts),
+                                    color: Color.green.opacity(0.75),
+                                    lineWidth: 1.25,
+                                    dash: [3, 3]
+                                )
+                            ],
+                            yLabel: { String(format: "%.0f W", $0) }
+                        )
                         .frame(height: 126)
                     } else {
                         let minT = max(15.0, (vm.liveSeries.map(\.tempC).min() ?? 24.0) - 2.0)
                         let maxT = max(38.0, (vm.liveSeries.map(\.tempC).max() ?? 34.0) + 2.0)
-                        Chart(vm.liveSeries) { pt in
-                            AreaMark(
-                                x: .value("Time", pt.index),
-                                yStart: .value("Min", minT),
-                                yEnd: .value("Temp", pt.tempC)
-                            )
-                            .foregroundStyle(Color.orange.opacity(0.14))
-                            .interpolationMethod(.catmullRom)
-
-                            LineMark(
-                                x: .value("Time", pt.index),
-                                y: .value("Temp", pt.tempC)
-                            )
-                            .foregroundStyle(Color.orange)
-                            .lineStyle(StrokeStyle(lineWidth: 1.75))
-                            .interpolationMethod(.catmullRom)
-                        }
-                        .chartYScale(domain: minT...maxT)
-                        .chartXAxis(.hidden)
-                        .chartYAxis {
-                            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { val in
-                                AxisGridLine()
-                                AxisValueLabel {
-                                    if let v = val.as(Double.self) {
-                                        Text(String(format: "%.0f°C", v))
-                                            .font(.caption2)
-                                            .monospacedDigit()
-                                    }
-                                }
-                            }
-                        }
+                        BBLineChart(
+                            series: [
+                                BBChartSeries(
+                                    id: "temperature",
+                                    values: vm.liveSeries.map(\.tempC),
+                                    color: .orange,
+                                    areaOpacity: 0.14
+                                )
+                            ],
+                            yDomain: minT...maxT,
+                            yLabel: { String(format: "%.0f°C", $0) }
+                        )
                         .frame(height: 126)
                     }
                 }
@@ -1357,84 +1317,51 @@ private struct SystemBatteryHealthPane: View {
             let dailies = vm.dailySummaries
             let minH = max(70.0, (dailies.map(\.healthPercent).min() ?? 95.0) - 2.0)
             let maxH = min(106.0, (dailies.map(\.healthPercent).max() ?? 100.0) + 1.5)
-            Chart(dailies) { item in
-                AreaMark(
-                    x: .value("Date", item.date),
-                    yStart: .value("Base", minH),
-                    yEnd: .value("Health", item.healthPercent)
-                )
-                .foregroundStyle(Color.green.opacity(0.14))
-                .interpolationMethod(.catmullRom)
-
-                LineMark(
-                    x: .value("Date", item.date),
-                    y: .value("Health", item.healthPercent)
-                )
-                .foregroundStyle(Color.green)
-                .lineStyle(StrokeStyle(lineWidth: 1.75))
-                .interpolationMethod(.catmullRom)
-            }
-            .chartYScale(domain: minH...maxH)
-            .chartYAxis {
-                AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { val in
-                    AxisGridLine()
-                    AxisValueLabel {
-                        if let v = val.as(Double.self) {
-                            Text(String(format: "%.0f%%", v))
-                                .font(.caption2)
-                                .monospacedDigit()
-                        }
-                    }
-                }
-            }
+            BBLineChart(
+                series: [
+                    BBChartSeries(
+                        id: "health",
+                        values: dailies.map(\.healthPercent),
+                        color: .green,
+                        areaOpacity: 0.14
+                    )
+                ],
+                yDomain: minH...maxH,
+                xLabels: BBChartMath.dateLabels(dailies.map(\.date)),
+                yLabel: { String(format: "%.0f%%", $0) }
+            )
 
         case .temperature:
-            Chart(vm.dailySummaries) { item in
-                LineMark(
-                    x: .value("Date", item.date),
-                    y: .value("Avg", item.avgTempC)
-                )
-                .foregroundStyle(Color.orange)
-                .lineStyle(StrokeStyle(lineWidth: 1.75))
-                .interpolationMethod(.catmullRom)
-            }
-            .chartYScale(domain: 18...44)
-            .chartYAxis {
-                AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { val in
-                    AxisGridLine()
-                    AxisValueLabel {
-                        if let v = val.as(Double.self) {
-                            Text(String(format: "%.0f°C", v))
-                                .font(.caption2)
-                                .monospacedDigit()
-                        }
-                    }
-                }
-            }
+            BBLineChart(
+                series: [
+                    BBChartSeries(
+                        id: "averageTemperature",
+                        values: vm.dailySummaries.map(\.avgTempC),
+                        color: .orange
+                    )
+                ],
+                yDomain: 18...44,
+                xLabels: BBChartMath.dateLabels(vm.dailySummaries.map(\.date)),
+                yLabel: { String(format: "%.0f°C", $0) }
+            )
 
         case .resistance:
             if vm.resistanceSamples.count >= 2 {
                 let minR = max(0, (vm.resistanceSamples.map(\.milliohms).min() ?? 30) - 6)
                 let maxR = max(minR + 15, (vm.resistanceSamples.map(\.milliohms).max() ?? 60) + 6)
-                Chart(Array(vm.resistanceSamples.enumerated()), id: \.offset) { idx, pt in
-                    AreaMark(
-                        x: .value("Sample", idx),
-                        yStart: .value("Base", minR),
-                        yEnd: .value("mOhm", pt.milliohms)
-                    )
-                    .foregroundStyle(Color.accentColor.opacity(0.14))
-                    .interpolationMethod(.catmullRom)
-
-                    LineMark(
-                        x: .value("Sample", idx),
-                        y: .value("mOhm", pt.milliohms)
-                    )
-                    .foregroundStyle(Color.accentColor)
-                    .lineStyle(StrokeStyle(lineWidth: 1.75))
-                    .interpolationMethod(.catmullRom)
-                }
-                .chartYScale(domain: minR...maxR)
-                .chartXAxis(.hidden)
+                BBLineChart(
+                    series: [
+                        BBChartSeries(
+                            id: "resistance",
+                            values: vm.resistanceSamples.map(\.milliohms),
+                            color: .accentColor,
+                            areaOpacity: 0.14
+                        )
+                    ],
+                    yDomain: minR...maxR,
+                    style: BBChartStyle(yAxisTrailing: true),
+                    yLabel: { String(format: "%.0f", $0) }
+                )
             } else {
                 Text("Waiting for load steps to record DC internal resistance.")
                     .font(.caption)

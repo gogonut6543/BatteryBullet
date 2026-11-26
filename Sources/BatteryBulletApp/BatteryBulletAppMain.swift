@@ -405,7 +405,7 @@ struct BatteryBulletSwiftUIApp: App {
 }
 
 /// Root view hosted inside our AppKit-owned Dashboard `NSWindow`.
-/// Destroyed completely (along with its `NSHostingController` & Swift Charts Metal surfaces) on close.
+/// Destroyed completely (along with its `NSHostingController`) on close.
 private struct DashboardRootContentView: View {
     @ObservedObject var vm: BatteryBulletViewModel
     let appDelegate: BatteryBulletAppDelegate

@@ -1,5 +1,4 @@
 import SwiftUI
-import Charts
 import BatteryBulletCore
 
 /// Dashboard Tab 1: Live Power Flow Schematic, Apple Silicon Power Rail Breakdown,
@@ -90,7 +89,7 @@ public struct PowerFlowTabView: View {
                 // 2. Apple Silicon Power Rail Breakdown (CPU / GPU / ANE / DRAM / Other)
                 powerRailBreakdownCard
 
-                // 3. Multi-Series Live Oscilloscope (Swift Charts)
+                // 3. Multi-Series Live Oscilloscope
                 oscilloscopeCard
 
                 // 4. Two-Column Telemetry Rack: Energy Hogs + Thermal/Fan Sensors
@@ -242,65 +241,34 @@ public struct PowerFlowTabView: View {
         }
         let yMax = max(12.0, ceil((peakW * 1.15) / 5.0) * 5.0)
 
-        return Chart {
-            ForEach(points) { pt in
-                AreaMark(
-                    x: .value("Sample", pt.index),
-                    y: .value("Wall W", pt.wallWatts),
-                    series: .value("Series", "Wall")
+        return BBLineChart(
+            series: [
+                BBChartSeries(
+                    id: "wall",
+                    values: points.map(\.wallWatts),
+                    color: BBColors.bypassEmerald,
+                    lineWidth: 1.8,
+                    areaOpacity: 0.22,
+                    areaBottomOpacity: 0.01
+                ),
+                BBChartSeries(
+                    id: "system",
+                    values: points.map(\.systemWatts),
+                    color: BBColors.voltageCyan,
+                    lineWidth: 2.0
+                ),
+                BBChartSeries(
+                    id: "battery",
+                    values: points.map { abs($0.batteryWatts) },
+                    color: BBColors.signalOrange,
+                    lineWidth: 1.7,
+                    dash: [4, 2]
                 )
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: [BBColors.bypassEmerald.opacity(0.22), BBColors.bypassEmerald.opacity(0.01)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-                .interpolationMethod(.catmullRom)
-
-                LineMark(
-                    x: .value("Sample", pt.index),
-                    y: .value("Wall W", pt.wallWatts),
-                    series: .value("Series", "Wall")
-                )
-                .foregroundStyle(BBColors.bypassEmerald)
-                .lineStyle(StrokeStyle(lineWidth: 1.8))
-                .interpolationMethod(.catmullRom)
-
-                LineMark(
-                    x: .value("Sample", pt.index),
-                    y: .value("System W", pt.systemWatts),
-                    series: .value("Series", "System")
-                )
-                .foregroundStyle(BBColors.voltageCyan)
-                .lineStyle(StrokeStyle(lineWidth: 2.0))
-                .interpolationMethod(.catmullRom)
-
-                LineMark(
-                    x: .value("Sample", pt.index),
-                    y: .value("Battery W", abs(pt.batteryWatts)),
-                    series: .value("Series", "Battery")
-                )
-                .foregroundStyle(BBColors.signalOrange)
-                .lineStyle(StrokeStyle(lineWidth: 1.7, dash: [4, 2]))
-                .interpolationMethod(.catmullRom)
-            }
-        }
-        .chartYScale(domain: 0...yMax)
-        .chartXAxis(.hidden)
-        .chartYAxis {
-            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
-                    .foregroundStyle(BBColors.hairline)
-                AxisValueLabel {
-                    if let v = value.as(Double.self) {
-                        Text(String(format: "%.0fW", v))
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(BBColors.textTertiary)
-                    }
-                }
-            }
-        }
+            ],
+            yDomain: 0...yMax,
+            style: .studio,
+            yLabel: { String(format: "%.0fW", $0) }
+        )
     }
 
     private var thermalChart: some View {
@@ -309,55 +277,29 @@ public struct PowerFlowTabView: View {
         let minTemp = max(15.0, (points.map(\.tempC).min() ?? 24.0) - 3.0)
         let maxTemp = max(heatCap + 2.0, (points.map(\.tempC).max() ?? 34.0) + 2.0)
 
-        return Chart {
-            RuleMark(y: .value("Heat Guard", heatCap))
-                .foregroundStyle(BBColors.alertCrimson.opacity(0.75))
-                .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
-                .annotation(position: .top, alignment: .trailing) {
-                    Text("HEAT GUARD \(Int(heatCap))°C")
-                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(BBColors.alertCrimson)
-                }
-
-            ForEach(points) { pt in
-                AreaMark(
-                    x: .value("Sample", pt.index),
-                    yStart: .value("Min", minTemp),
-                    yEnd: .value("Temp", pt.tempC)
+        return BBLineChart(
+            series: [
+                BBChartSeries(
+                    id: "temperature",
+                    values: points.map(\.tempC),
+                    color: BBColors.thermalAmber,
+                    lineWidth: 2.0,
+                    areaOpacity: 0.28,
+                    areaBottomOpacity: 0.02
                 )
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: [BBColors.thermalAmber.opacity(0.28), BBColors.thermalAmber.opacity(0.02)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+            ],
+            rules: [
+                BBChartRule(
+                    id: "heatGuard",
+                    value: heatCap,
+                    color: BBColors.alertCrimson.opacity(0.75),
+                    label: "HEAT GUARD \(Int(heatCap))°C"
                 )
-                .interpolationMethod(.catmullRom)
-
-                LineMark(
-                    x: .value("Sample", pt.index),
-                    y: .value("Temp", pt.tempC)
-                )
-                .foregroundStyle(BBColors.thermalAmber)
-                .lineStyle(StrokeStyle(lineWidth: 2.0))
-                .interpolationMethod(.catmullRom)
-            }
-        }
-        .chartYScale(domain: minTemp...maxTemp)
-        .chartXAxis(.hidden)
-        .chartYAxis {
-            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
-                    .foregroundStyle(BBColors.hairline)
-                AxisValueLabel {
-                    if let v = value.as(Double.self) {
-                        Text(String(format: "%.0f°", v))
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(BBColors.textTertiary)
-                    }
-                }
-            }
-        }
+            ],
+            yDomain: minTemp...maxTemp,
+            style: .studio,
+            yLabel: { String(format: "%.0f°", $0) }
+        )
     }
 
     private func chartLegendDot(_ label: String, color: Color) -> some View {
