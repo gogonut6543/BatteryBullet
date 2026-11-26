@@ -701,6 +701,12 @@ public final class BatteryBulletViewModel: ObservableObject {
 
     private var isPollingStarted: Bool = false
     private var isSystemSleeping: Bool = false
+
+    // Daemon commands run on this serial queue so a slow reply never freezes the interface, and so
+    // commands still reach the daemon in the order they were issued.
+    private let commandQueue = DispatchQueue(label: "com.batterybullet.daemon.commands", qos: .userInitiated)
+    private var commandsInFlight: Int = 0
+    private var latestCommandID: Int = 0
     private var suppressThemePersistence: Bool = false
 
     // Idle sparkline ring buffer (keeps max 30 pts without firing SwiftUI redraws while hidden)
@@ -1112,7 +1118,10 @@ public final class BatteryBulletViewModel: ObservableObject {
             self.activeSocketPath = res.activeSocketPath
         }
 
-        if let status = res.daemonStatus {
+        if res.daemonStatus != nil, commandsInFlight > 0 {
+            // A command the user just issued is still on its way and this poll may predate it.
+            // Leave what they chose on screen; the command's own reply carries the new state.
+        } else if let status = res.daemonStatus {
             if !Self.daemonStatusesVisuallyEqual(self.daemonStatus, status) {
                 self.daemonStatus = status
             }
@@ -1647,13 +1656,39 @@ public final class BatteryBulletViewModel: ObservableObject {
         executeDaemonCommand(.restoreDefaults, label: "Restored factory charging defaults")
     }
 
+    /// Sends a command to the daemon without blocking the main thread.
+    ///
+    /// Callers update their own state first (the new limit, the toggled switch), so the interface
+    /// reflects the choice at once; the daemon's reply then confirms or corrects it.
     private func executeDaemonCommand(_ command: DaemonCommand, label: String) {
         if isDemoMode {
             showToast(label, isError: false)
             return
         }
 
-        let response = ipcClient.send(command, timeout: 2.0)
+        commandsInFlight += 1
+        latestCommandID += 1
+        let commandID = latestCommandID
+        let client = ipcClient
+        commandQueue.async { [weak self] in
+            let response = client.send(command, timeout: 8.0)
+            let reachable = response.ok ? client.isDaemonReachable() : false
+            Task { @MainActor [weak self] in
+                self?.finishDaemonCommand(response, label: label, commandID: commandID, reachable: reachable)
+            }
+        }
+        syncSharedPollConfig()
+    }
+
+    private func finishDaemonCommand(_ response: DaemonResponse, label: String, commandID: Int, reachable: Bool) {
+        commandsInFlight = max(0, commandsInFlight - 1)
+        // When a newer command is already on its way, its reply carries the state that matters.
+        // Applying this older one would briefly show a value the user has already moved past.
+        guard commandID == latestCommandID else {
+            syncSharedPollConfig()
+            return
+        }
+
         if response.ok {
             if let status = response.status {
                 if !Self.daemonStatusesVisuallyEqual(self.daemonStatus, status) {
@@ -1666,7 +1701,6 @@ public final class BatteryBulletViewModel: ObservableObject {
                 if self.lowPowerPolicy != status.lowPowerPolicy { self.lowPowerPolicy = status.lowPowerPolicy }
                 if self.lowPowerModeActive != status.lowPowerModeActive { self.lowPowerModeActive = status.lowPowerModeActive }
             }
-            let reachable = ipcClient.isDaemonReachable()
             if self.isDaemonReachable != reachable { self.isDaemonReachable = reachable }
             let answeredLocally = response.status?.isRunningAsRoot == false
             showToast(answeredLocally && !response.message.isEmpty ? response.message : label, isError: false)
