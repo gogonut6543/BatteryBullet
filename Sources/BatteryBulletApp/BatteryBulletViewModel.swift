@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import AppKit
-import Combine
+import Observation
 import ServiceManagement
 import BatteryBulletCore
 import BatteryBulletHardware
@@ -599,74 +599,77 @@ private final class TelemetryPollWorker: @unchecked Sendable {
 
 // MARK: - Primary ViewModel
 
+/// Views read this model through the Observation framework, so a change to one property
+/// re-evaluates only the view bodies that read that property.
 @MainActor
-public final class BatteryBulletViewModel: ObservableObject {
+@Observable
+public final class BatteryBulletViewModel {
     // Live Telemetry & Daemon State
-    @Published public var snapshot: BatteryTelemetrySnapshot = BatteryTelemetrySnapshot()
-    @Published public var daemonStatus: DaemonStatus = DaemonStatus()
-    @Published public var isDaemonReachable: Bool = false
-    @Published public var isDaemonInstalled: Bool = DaemonInstaller.isInstalled()
-    @Published public var activeSocketPath: String? = nil
+    public var snapshot: BatteryTelemetrySnapshot = BatteryTelemetrySnapshot()
+    public var daemonStatus: DaemonStatus = DaemonStatus()
+    public var isDaemonReachable: Bool = false
+    public var isDaemonInstalled: Bool = DaemonInstaller.isInstalled()
+    public var activeSocketPath: String? = nil
 
     // Editable local policy mirrors (synced to daemon / native fallback)
-    @Published public var policy: ChargePolicy = ChargePolicy()
-    @Published public var calibration: CalibrationState = CalibrationState()
+    public var policy: ChargePolicy = ChargePolicy()
+    public var calibration: CalibrationState = CalibrationState()
 
     // Live Sparkline History (up to 120 samples when Dashboard open; trimmed to 30 when closed)
-    @Published public var liveSeries: [LiveTelemetryPoint] = []
+    public var liveSeries: [LiveTelemetryPoint] = []
 
     // Energy Hogs & Conflicts
-    @Published public var topEnergyApps: [AppEnergyUsage] = []
-    @Published public var conflicts: [ConflictItem] = []
+    public var topEnergyApps: [AppEnergyUsage] = []
+    public var conflicts: [ConflictItem] = []
 
     // v2.0 Hardware Telemetry (Apple Silicon Power Rails, Peripherals, Sleep Forensics, Chargers)
-    @Published public var powerRails: PowerRailBreakdown = .init()
-    @Published public var connectedDevices: [ConnectedDeviceBattery] = []
-    @Published public var sleepForensics: SleepForensicsReport = .init()
-    @Published public var currentCharger: ChargerFingerprint? = nil
-    @Published public var savedChargers: [ChargerFingerprint] = []
+    public var powerRails: PowerRailBreakdown = .init()
+    public var connectedDevices: [ConnectedDeviceBattery] = []
+    public var sleepForensics: SleepForensicsReport = .init()
+    public var currentCharger: ChargerFingerprint? = nil
+    public var savedChargers: [ChargerFingerprint] = []
 
     // v2.0 Daemon Hardware Control (Cool-Charge Fan Curve & Auto Low Power Mode)
-    @Published public var fanControl: CoolChargeFanConfig = .init()
-    @Published public var fanOverrideActive: Bool = false
-    @Published public var lowPowerPolicy: LowPowerModePolicy = .init()
-    @Published public var lowPowerModeActive: Bool = false
+    public var fanControl: CoolChargeFanConfig = .init()
+    public var fanOverrideActive: Bool = false
+    public var lowPowerPolicy: LowPowerModePolicy = .init()
+    public var lowPowerModeActive: Bool = false
 
     // Automation Profiles & True Auto-Switching
-    @Published public var profiles: [AutomationProfile] = []
-    @Published public var activeAutomationMatch: AutomationMatch? = nil
-    @Published public var currentWiFiSSID: String? = nil
-    @Published public var autoSwitchProfiles: Bool = true
-    @Published public var manualOverridePinned: Bool = false
+    public var profiles: [AutomationProfile] = []
+    public var activeAutomationMatch: AutomationMatch? = nil
+    public var currentWiFiSSID: String? = nil
+    public var autoSwitchProfiles: Bool = true
+    public var manualOverridePinned: Bool = false
 
     // v2.0 Adaptive Routine Trainer & Internal Resistance (mΩ)
-    @Published public var routinePrediction: RoutinePrediction = .init()
-    @Published public var routineSlots: [RoutineSlot] = []
-    @Published public var resistanceSamples: [InternalResistanceSample] = []
-    @Published public var resistanceInterpretation: String = "Collecting load-step impedance samples"
+    public var routinePrediction: RoutinePrediction = .init()
+    public var routineSlots: [RoutineSlot] = []
+    public var resistanceSamples: [InternalResistanceSample] = []
+    public var resistanceInterpretation: String = "Collecting load-step impedance samples"
 
     // Longevity & Health
-    @Published public var longevityReport: LongevityReport = LongevityReport()
-    @Published public var dailySummaries: [DailyHealthSummary] = []
-    @Published public var calibrationRecords: [CalibrationRecord] = []
+    public var longevityReport: LongevityReport = LongevityReport()
+    public var dailySummaries: [DailyHealthSummary] = []
+    public var calibrationRecords: [CalibrationRecord] = []
 
     // v2.0 App Preferences (Launch at Login, Floating HUD, Smart Notifications)
-    @Published public var launchAtLoginEnabled: Bool = false
-    @Published public var isPopoverVisible: Bool = false
-    @Published public var isDashboardVisible: Bool = false
-    @Published public var isHUDVisible: Bool = false
-    @Published public var hudHotkeyEnabled: Bool = true
-    @Published public var notificationPrefs: NotificationPreferences = .init()
+    public var launchAtLoginEnabled: Bool = false
+    public var isPopoverVisible: Bool = false
+    public var isDashboardVisible: Bool = false
+    public var isHUDVisible: Bool = false
+    public var hudHotkeyEnabled: Bool = true
+    public var notificationPrefs: NotificationPreferences = .init()
 
     // UI Preferences & State
-    @Published public var appTheme: AppTheme = .systemSettings {
+    public var appTheme: AppTheme = .systemSettings {
         didSet {
             if !suppressThemePersistence && oldValue != appTheme {
                 UserDefaults.standard.set(appTheme.rawValue, forKey: Self.appThemeKey)
             }
         }
     }
-    @Published public var selectedTab: DashboardTab = .power {
+    public var selectedTab: DashboardTab = .power {
         didSet {
             syncSharedPollConfig()
             if oldValue != selectedTab && isDashboardVisible {
@@ -674,20 +677,20 @@ public final class BatteryBulletViewModel: ObservableObject {
             }
         }
     }
-    @Published public var menuBarStyle: MenuBarStyle = .precisionPill {
+    public var menuBarStyle: MenuBarStyle = .precisionPill {
         didSet {
             UserDefaults.standard.set(menuBarStyle.rawValue, forKey: "BatteryBullet.menuBarStyle")
             syncSharedPollConfig()
         }
     }
-    @Published public var toast: BBToast? = nil
-    @Published public var isBusyDaemonInstall: Bool = false
-    @Published public var isUIActive: Bool = false
-    @Published public var isDemoMode: Bool
-    @Published public var isUsingSampleFallback: Bool = false
+    public var toast: BBToast? = nil
+    public var isBusyDaemonInstall: Bool = false
+    public var isUIActive: Bool = false
+    public var isDemoMode: Bool
+    public var isUsingSampleFallback: Bool = false
 
     /// Callback hooked by App entry so `batterybullet://dashboard` opens the Dashboard window cleanly.
-    public var onOpenDashboardRequested: (() -> Void)?
+    @ObservationIgnored public var onOpenDashboardRequested: (() -> Void)?
 
     // Dependencies (all Sendable / thread-safe for off-main `.utility` polling)
     private let telemetryProvider = HardwareTelemetryProvider()
@@ -699,22 +702,22 @@ public final class BatteryBulletViewModel: ObservableObject {
     private let routineTrainer = RoutineTrainer()
     private let worker: TelemetryPollWorker
 
-    private var isPollingStarted: Bool = false
-    private var isSystemSleeping: Bool = false
+    @ObservationIgnored private var isPollingStarted: Bool = false
+    @ObservationIgnored private var isSystemSleeping: Bool = false
 
     // Daemon commands run on this serial queue so a slow reply never freezes the interface, and so
     // commands still reach the daemon in the order they were issued.
     private let commandQueue = DispatchQueue(label: "com.batterybullet.daemon.commands", qos: .userInitiated)
-    private var commandsInFlight: Int = 0
-    private var latestCommandID: Int = 0
-    private var suppressThemePersistence: Bool = false
+    @ObservationIgnored private var commandsInFlight: Int = 0
+    @ObservationIgnored private var latestCommandID: Int = 0
+    @ObservationIgnored private var suppressThemePersistence: Bool = false
 
     // Idle sparkline ring buffer (keeps max 30 pts without firing SwiftUI redraws while hidden)
-    private var idleSeriesBuffer: [LiveTelemetryPoint] = []
-    private var sampleCounter: Int = 0
-    nonisolated(unsafe) private var toastDismissTask: Task<Void, Never>?
-    nonisolated(unsafe) private var sleepObserver: NSObjectProtocol?
-    nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored private var idleSeriesBuffer: [LiveTelemetryPoint] = []
+    @ObservationIgnored private var sampleCounter: Int = 0
+    @ObservationIgnored nonisolated(unsafe) private var toastDismissTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var sleepObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
 
     private static let appThemeKey = "BatteryBullet.appTheme"
     private static let autoSwitchKey = "BatteryBullet.v2.autoSwitchProfiles"
@@ -728,7 +731,6 @@ public final class BatteryBulletViewModel: ObservableObject {
         initialTheme: AppTheme? = nil
     ) {
         self.isDemoMode = demoMode
-        self.selectedTab = initialTab
         self.worker = TelemetryPollWorker(
             telemetryProvider: telemetryProvider,
             ipcClient: ipcClient,
@@ -738,6 +740,8 @@ public final class BatteryBulletViewModel: ObservableObject {
             autoSwitchCoordinator: autoSwitchCoordinator,
             routineTrainer: routineTrainer
         )
+        // Set once every stored property exists: the observer on `selectedTab` talks to the worker.
+        self.selectedTab = initialTab
 
         // Without the daemon, drive macOS's own charge limit directly (works on macOS 27, no root).
         if !demoMode {
@@ -1939,7 +1943,7 @@ public final class BatteryBulletViewModel: ObservableObject {
             idleSeriesBuffer.removeFirst(idleSeriesBuffer.count - 30)
         }
 
-        // Only publish `@Published liveSeries` mutations when Power Flow chart is actually visible
+        // Only change `liveSeries` while the Power Flow chart is actually visible
         if isDashboardVisible && selectedTab == .power {
             liveSeries.append(pt)
             if liveSeries.count > 120 {

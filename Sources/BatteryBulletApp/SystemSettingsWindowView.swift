@@ -67,7 +67,7 @@ public enum SystemSettingsPane: String, CaseIterable, Identifiable {
 // MARK: - Authentic Apple macOS System Settings Window (`760×600`)
 
 public struct SystemSettingsWindowView: View {
-    @ObservedObject public var vm: BatteryBulletViewModel
+    public var vm: BatteryBulletViewModel
     public var isSnapshot: Bool
 
     @State private var selectedPane: SystemSettingsPane
@@ -98,10 +98,12 @@ public struct SystemSettingsWindowView: View {
                     .listStyle(.sidebar)
                     .navigationSplitViewColumnWidth(min: 200, ideal: 215, max: 240)
                 } detail: {
-                    detailPane(for: selectedPane)
-                        .id(selectedPane)
-                        .navigationTitle(selectedPane.title)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // Each pane is built once and kept; see `PaneDeck`.
+                    PaneDeck(panes: SystemSettingsPane.allCases, selection: selectedPane) { pane in
+                        SystemSettingsPaneContent(pane: pane, vm: vm)
+                    }
+                    .navigationTitle(selectedPane.title)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
@@ -184,15 +186,20 @@ public struct SystemSettingsWindowView: View {
 
                 Divider()
 
-                detailPane(for: selectedPane)
+                SystemSettingsPaneContent(pane: selectedPane, vm: vm)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
+}
 
-    @ViewBuilder
-    private func detailPane(for pane: SystemSettingsPane) -> some View {
+/// The form for one sidebar entry.
+private struct SystemSettingsPaneContent: View {
+    let pane: SystemSettingsPane
+    let vm: BatteryBulletViewModel
+
+    var body: some View {
         switch pane {
         case .battery:
             SystemBatteryPane(vm: vm)
@@ -228,20 +235,31 @@ private struct SystemSettingsSidebarIcon: View {
 
 // MARK: - Pane 1: Battery
 
+// Every pane below is a form made of small parts. Each part reads the model inside a `PaneScope`,
+// so a change in the model re-evaluates only the parts that show the changed value. The parts
+// that show telemetry are marked `.whileOnScreen`, so a pane kept off screen by the `PaneDeck` is
+// not re-evaluated every time a reading arrives. The pane itself reads nothing.
+
 private struct SystemBatteryPane: View {
-    @ObservedObject var vm: BatteryBulletViewModel
+    let vm: BatteryBulletViewModel
 
-    @State private var limitDraft: Double = 80
-    @State private var fanRPMDraft: Double = 3600
-    @State private var adapterNameDraft: String = ""
-    @State private var lastChargerSig: String = ""
-    @State private var showPDRails: Bool = false
-
-    private var levelColor: Color {
-        if vm.snapshot.stateOfCharge <= 15 { return .red }
-        if vm.snapshot.stateOfCharge <= 25 { return .orange }
-        return .green
+    var body: some View {
+        Form {
+            BatteryLevelSection(vm: vm)
+            ChargingSection(vm: vm)
+            Section("Cooling & Adapter") {
+                CoolChargeFanRows(vm: vm)
+                PowerAdapterRows(vm: vm)
+                PowerDeliveryRailsRow(vm: vm)
+            }
+        }
+        .formStyle(.grouped)
     }
+}
+
+/// Section 1: the charge level, what the battery is doing, and the two quick actions.
+private struct BatteryLevelSection: View {
+    let vm: BatteryBulletViewModel
 
     private var stateSummary: String {
         let source = vm.snapshot.isExternalConnected ? "Power Adapter" : "Battery"
@@ -260,8 +278,7 @@ private struct SystemBatteryPane: View {
     }
 
     var body: some View {
-        Form {
-            // Section 1: Hero Battery Level Summary
+        PaneScope(updates: .whileOnScreen) {
             Section {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .center, spacing: 12) {
@@ -284,44 +301,81 @@ private struct SystemBatteryPane: View {
 
                         Spacer(minLength: 8)
 
-                        HStack(spacing: 8) {
-                            Button(vm.policy.topUpActive ? "Cancel Top-Up" : "Charge to Full Now") {
-                                vm.toggleTopUp()
-                            }
-                            .controlSize(.small)
-
-                            Button(vm.policy.activeDischargeEnabled ? "Stop Discharge" : "Discharge") {
-                                vm.toggleActiveDischarge()
-                            }
-                            .controlSize(.small)
-                        }
+                        BatteryQuickActions(vm: vm)
                     }
 
                     // Calm horizontal level bar with subtle charge-cap tick
-                    GeometryReader { geo in
-                        let socFrac = min(1.0, max(0.03, Double(vm.snapshot.stateOfCharge) / 100.0))
-                        let capFrac = min(1.0, max(0.0, Double(vm.policy.chargeLimit) / 100.0))
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Color.primary.opacity(0.10))
-                                .frame(height: 8)
-                            Capsule()
-                                .fill(levelColor)
-                                .frame(width: CGFloat(SegmentedBarLayout.clampedBarWidth(fraction: socFrac, totalWidth: Double(geo.size.width), minWidth: 8)), height: 8)
-                            if vm.policy.chargeLimit < 100 {
-                                Rectangle()
-                                    .fill(Color.primary.opacity(0.45))
-                                    .frame(width: 1.5, height: 12)
-                                    .offset(x: CGFloat(SegmentedBarLayout.clampedMarkerOffset(fraction: capFrac, totalWidth: Double(geo.size.width), markerWidth: 1.5)))
-                            }
-                        }
-                    }
-                    .frame(height: 12)
+                    BatteryLevelBar(stateOfCharge: vm.snapshot.stateOfCharge, chargeLimit: vm.policy.chargeLimit)
+                        .frame(height: 12)
                 }
                 .padding(.vertical, 4)
             }
+        }
+    }
+}
 
-            // Section 2: Charging
+/// The top-up and discharge buttons. They follow the charge policy only, so a telemetry reading
+/// does not touch them.
+private struct BatteryQuickActions: View {
+    let vm: BatteryBulletViewModel
+
+    var body: some View {
+        PaneScope {
+            HStack(spacing: 8) {
+                Button(vm.policy.topUpActive ? "Cancel Top-Up" : "Charge to Full Now") {
+                    vm.toggleTopUp()
+                }
+                .controlSize(.small)
+
+                Button(vm.policy.activeDischargeEnabled ? "Stop Discharge" : "Discharge") {
+                    vm.toggleActiveDischarge()
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+}
+
+private struct BatteryLevelBar: View {
+    let stateOfCharge: Int
+    let chargeLimit: Int
+
+    private var levelColor: Color {
+        if stateOfCharge <= 15 { return .red }
+        if stateOfCharge <= 25 { return .orange }
+        return .green
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let socFrac = min(1.0, max(0.03, Double(stateOfCharge) / 100.0))
+            let capFrac = min(1.0, max(0.0, Double(chargeLimit) / 100.0))
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.10))
+                    .frame(height: 8)
+                Capsule()
+                    .fill(levelColor)
+                    .frame(width: CGFloat(SegmentedBarLayout.clampedBarWidth(fraction: socFrac, totalWidth: Double(geo.size.width), minWidth: 8)), height: 8)
+                if chargeLimit < 100 {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.45))
+                        .frame(width: 1.5, height: 12)
+                        .offset(x: CGFloat(SegmentedBarLayout.clampedMarkerOffset(fraction: capFrac, totalWidth: Double(geo.size.width), markerWidth: 1.5)))
+                }
+            }
+        }
+    }
+}
+
+/// Section 2: charge limit, sailing, heat protection and the MagSafe light.
+private struct ChargingSection: View {
+    let vm: BatteryBulletViewModel
+
+    @State private var limitDraft: Double = 80
+
+    var body: some View {
+        PaneScope {
             Section("Charging") {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -350,6 +404,12 @@ private struct SystemBatteryPane: View {
                     .frame(height: 14)
                 }
                 .padding(.vertical, 2)
+                .onAppear {
+                    limitDraft = Double(vm.policy.chargeLimit)
+                }
+                .onChange(of: vm.policy.chargeLimit) { _, v in
+                    limitDraft = Double(v)
+                }
 
                 Toggle(isOn: Binding(
                     get: { vm.policy.sailing.enabled },
@@ -421,10 +481,13 @@ private struct SystemBatteryPane: View {
                         .labelsHidden()
                     }
 
-                    LabeledContent("Resume Below") {
-                        Text("\(Int(vm.policy.heatProtection.resumeTempC))°C (Currently \(BBFormat.tempC(vm.snapshot.thermals.batteryTempC)))")
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
+                    // The only row here that shows a live reading, so it is a part of its own.
+                    PaneScope(updates: .whileOnScreen) {
+                        LabeledContent("Resume Below") {
+                            Text("\(Int(vm.policy.heatProtection.resumeTempC))°C (Currently \(BBFormat.tempC(vm.snapshot.thermals.batteryTempC)))")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
                     }
                 }
 
@@ -437,144 +500,6 @@ private struct SystemBatteryPane: View {
                     }
                 }
             }
-
-            // Section 3: Cooling & Adapter
-            Section("Cooling & Adapter") {
-                Toggle(isOn: Binding(
-                    get: { vm.fanControl.enabled },
-                    set: { on in
-                        var cfg = vm.fanControl
-                        cfg.enabled = on
-                        vm.setFanControl(cfg)
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Cool-Charge Fan")
-                        Text("Run cooling fan gently during fast charging or elevated battery temperatures")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if vm.fanControl.enabled {
-                    let minRPM = max(1200.0, vm.snapshot.fan.rpmMin)
-                    let maxRPM = max(minRPM + 500, vm.snapshot.fan.rpmMax)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Target Fan Speed")
-                            Spacer()
-                            Text("\(Int(fanRPMDraft)) RPM (Now \(Int(vm.snapshot.fan.rpmActual)) RPM)")
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
-                        Slider(value: $fanRPMDraft, in: minRPM...maxRPM, step: 100) { editing in
-                            if !editing {
-                                var cfg = vm.fanControl
-                                cfg.targetRPM = Int(fanRPMDraft)
-                                vm.setFanControl(cfg)
-                            }
-                        }
-                        .labelsHidden()
-                    }
-
-                    HStack {
-                        Text("Trigger Temperature")
-                        Spacer()
-                        Text("\(Int(vm.fanControl.triggerTempC))°C")
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                        Stepper(
-                            "",
-                            value: Binding(
-                                get: { Int(vm.fanControl.triggerTempC) },
-                                set: { val in
-                                    var cfg = vm.fanControl
-                                    cfg.triggerTempC = Double(val)
-                                    cfg.releaseTempC = min(cfg.releaseTempC, Double(val - 2))
-                                    vm.setFanControl(cfg)
-                                }
-                            ),
-                            in: 30...42
-                        )
-                        .labelsHidden()
-                    }
-
-                    Toggle("Cool While Fast Charging", isOn: Binding(
-                        get: { vm.fanControl.coolWhileFastCharging },
-                        set: { on in
-                            var cfg = vm.fanControl
-                            cfg.coolWhileFastCharging = on
-                            vm.setFanControl(cfg)
-                        }
-                    ))
-                }
-
-                if let charger = vm.currentCharger {
-                    LabeledContent("Power Adapter") {
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text(String(format: "%@ · %.0fV / %.1fA", charger.customName, charger.negotiatedVoltageV, charger.negotiatedCurrentA))
-                                .monospacedDigit()
-                            if charger.isCableThrottled {
-                                Text(charger.throttleReason ?? "Cable is limiting adapter wattage")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                    }
-
-                    HStack(spacing: 8) {
-                        TextField("Adapter Name", text: $adapterNameDraft)
-                        Button("Save") {
-                            vm.renameCharger(signature: charger.signature, name: adapterNameDraft)
-                        }
-                        .controlSize(.small)
-                    }
-
-                    Picker("Linked Profile", selection: Binding<UUID?>(
-                        get: { charger.boundProfileID },
-                        set: { vm.bindCharger(signature: charger.signature, profileID: $0) }
-                    )) {
-                        Text("None").tag(UUID?.none)
-                        ForEach(vm.profiles) { prof in
-                            Text(prof.name).tag(Optional(prof.id))
-                        }
-                    }
-                } else {
-                    LabeledContent("Power Adapter", value: vm.snapshot.adapter.isConnected ? "\(vm.snapshot.adapter.description) (\(vm.snapshot.adapter.ratedWatts)W)" : "Not Connected")
-                }
-
-                if !vm.snapshot.adapter.pdoProfiles.isEmpty {
-                    DisclosureGroup("USB-C Power Delivery Rails (\(vm.snapshot.adapter.pdoProfiles.count))", isExpanded: $showPDRails) {
-                        ForEach(vm.snapshot.adapter.pdoProfiles) { pdo in
-                            let active = pdo.isActive || pdo.index == vm.snapshot.adapter.activePDOIndex
-                            LabeledContent("PDO \(pdo.index + 1)") {
-                                HStack(spacing: 6) {
-                                    Text(String(format: "%.0fV · %.1fA · %.0fW", pdo.maxVoltageVolts, pdo.maxCurrentAmps, pdo.maxWatts))
-                                        .monospacedDigit()
-                                        .foregroundStyle(active ? .primary : .secondary)
-                                    if active {
-                                        Text("Active")
-                                            .font(.caption)
-                                            .foregroundStyle(Color.accentColor)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .formStyle(.grouped)
-        .onAppear {
-            limitDraft = Double(vm.policy.chargeLimit)
-            fanRPMDraft = Double(vm.fanControl.targetRPM)
-            syncAdapterDraft()
-        }
-        .onChange(of: vm.policy.chargeLimit) { _, v in
-            limitDraft = Double(v)
-        }
-        .onChange(of: vm.currentCharger?.signature) { _, _ in
-            syncAdapterDraft()
         }
     }
 
@@ -588,6 +513,149 @@ private struct SystemBatteryPane: View {
         .monospacedDigit()
         .foregroundStyle(Int(limitDraft) == stop ? .primary : .secondary)
     }
+}
+
+/// Section 3, first rows: the Cool-Charge fan switch and, when it is on, its settings.
+private struct CoolChargeFanRows: View {
+    let vm: BatteryBulletViewModel
+
+    @State private var fanRPMDraft: Double = 3600
+
+    var body: some View {
+        PaneScope {
+            Toggle(isOn: Binding(
+                get: { vm.fanControl.enabled },
+                set: { on in
+                    var cfg = vm.fanControl
+                    cfg.enabled = on
+                    vm.setFanControl(cfg)
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Cool-Charge Fan")
+                    Text("Run cooling fan gently during fast charging or elevated battery temperatures")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .onAppear {
+                fanRPMDraft = Double(vm.fanControl.targetRPM)
+            }
+
+            if vm.fanControl.enabled {
+                // Shows the fan's current speed, so it follows telemetry on its own.
+                PaneScope(updates: .whileOnScreen) {
+                    let fan = vm.snapshot.fan
+                    let minRPM = max(1200.0, fan.rpmMin)
+                    let maxRPM = max(minRPM + 500, fan.rpmMax)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Target Fan Speed")
+                            Spacer()
+                            Text("\(Int(fanRPMDraft)) RPM (Now \(Int(fan.rpmActual)) RPM)")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Slider(value: $fanRPMDraft, in: minRPM...maxRPM, step: 100) { editing in
+                            if !editing {
+                                var cfg = vm.fanControl
+                                cfg.targetRPM = Int(fanRPMDraft)
+                                vm.setFanControl(cfg)
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                }
+
+                HStack {
+                    Text("Trigger Temperature")
+                    Spacer()
+                    Text("\(Int(vm.fanControl.triggerTempC))°C")
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Stepper(
+                        "",
+                        value: Binding(
+                            get: { Int(vm.fanControl.triggerTempC) },
+                            set: { val in
+                                var cfg = vm.fanControl
+                                cfg.triggerTempC = Double(val)
+                                cfg.releaseTempC = min(cfg.releaseTempC, Double(val - 2))
+                                vm.setFanControl(cfg)
+                            }
+                        ),
+                        in: 30...42
+                    )
+                    .labelsHidden()
+                }
+
+                Toggle("Cool While Fast Charging", isOn: Binding(
+                    get: { vm.fanControl.coolWhileFastCharging },
+                    set: { on in
+                        var cfg = vm.fanControl
+                        cfg.coolWhileFastCharging = on
+                        vm.setFanControl(cfg)
+                    }
+                ))
+            }
+        }
+    }
+}
+
+/// Section 3, middle rows: the connected power adapter, its name and its linked profile.
+private struct PowerAdapterRows: View {
+    let vm: BatteryBulletViewModel
+
+    @State private var adapterNameDraft: String = ""
+    @State private var lastChargerSig: String = ""
+
+    var body: some View {
+        PaneScope {
+            if let charger = vm.currentCharger {
+                LabeledContent("Power Adapter") {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(String(format: "%@ · %.0fV / %.1fA", charger.customName, charger.negotiatedVoltageV, charger.negotiatedCurrentA))
+                            .monospacedDigit()
+                        if charger.isCableThrottled {
+                            Text(charger.throttleReason ?? "Cable is limiting adapter wattage")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+                .onAppear {
+                    syncAdapterDraft()
+                }
+                .onChange(of: charger.signature) { _, _ in
+                    syncAdapterDraft()
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Adapter Name", text: $adapterNameDraft)
+                    Button("Save") {
+                        vm.renameCharger(signature: charger.signature, name: adapterNameDraft)
+                    }
+                    .controlSize(.small)
+                }
+
+                Picker("Linked Profile", selection: Binding<UUID?>(
+                    get: { charger.boundProfileID },
+                    set: { vm.bindCharger(signature: charger.signature, profileID: $0) }
+                )) {
+                    Text("None").tag(UUID?.none)
+                    ForEach(vm.profiles) { prof in
+                        Text(prof.name).tag(Optional(prof.id))
+                    }
+                }
+            } else {
+                // Without a recognised charger this row shows the adapter from telemetry.
+                PaneScope(updates: .whileOnScreen) {
+                    let adapter = vm.snapshot.adapter
+                    LabeledContent("Power Adapter", value: adapter.isConnected ? "\(adapter.description) (\(adapter.ratedWatts)W)" : "Not Connected")
+                }
+            }
+        }
+    }
 
     private func syncAdapterDraft() {
         if let charger = vm.currentCharger, charger.signature != lastChargerSig {
@@ -597,13 +665,93 @@ private struct SystemBatteryPane: View {
     }
 }
 
+/// Section 3, last row: the USB-C Power Delivery rails the adapter offers.
+private struct PowerDeliveryRailsRow: View {
+    let vm: BatteryBulletViewModel
+
+    @State private var showPDRails: Bool = false
+
+    var body: some View {
+        PaneScope(updates: .whileOnScreen) {
+            let adapter = vm.snapshot.adapter
+            if !adapter.pdoProfiles.isEmpty {
+                DisclosureGroup("USB-C Power Delivery Rails (\(adapter.pdoProfiles.count))", isExpanded: $showPDRails) {
+                    ForEach(adapter.pdoProfiles) { pdo in
+                        let active = pdo.isActive || pdo.index == adapter.activePDOIndex
+                        LabeledContent("PDO \(pdo.index + 1)") {
+                            HStack(spacing: 6) {
+                                Text(String(format: "%.0fV · %.1fA · %.0fW", pdo.maxVoltageVolts, pdo.maxCurrentAmps, pdo.maxWatts))
+                                    .monospacedDigit()
+                                    .foregroundStyle(active ? .primary : .secondary)
+                                if active {
+                                    Text("Active")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Pane 2: Power & Usage
 
 private struct SystemPowerUsagePane: View {
-    @ObservedObject var vm: BatteryBulletViewModel
+    let vm: BatteryBulletViewModel
+
+    var body: some View {
+        Form {
+            Section("Live Power") {
+                LivePowerReadout(vm: vm)
+                PowerHistoryChart(vm: vm)
+            }
+            SiliconPowerSection(vm: vm)
+            EnergyConsumersSection(vm: vm)
+            SleepHistorySection(vm: vm)
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// Section 1, first row: adapter, system and battery watts.
+private struct LivePowerReadout: View {
+    let vm: BatteryBulletViewModel
+
+    var body: some View {
+        PaneScope(updates: .whileOnScreen) {
+            let flow = vm.snapshot.powerFlow
+            HStack(spacing: 0) {
+                powerMetricColumn(title: "Adapter", value: String(format: "%.1f W", flow.wallInputWatts))
+                Divider().frame(height: 30)
+                powerMetricColumn(title: "System", value: String(format: "%.1f W", flow.systemLoadWatts))
+                Divider().frame(height: 30)
+                powerMetricColumn(title: "Battery", value: String(format: "%.1f W", flow.batteryPowerWatts))
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func powerMetricColumn(title: String, value: String) -> some View {
+        VStack(spacing: 2) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 16, weight: .semibold))
+                .monospacedDigit()
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+/// Section 1, second row: the power or temperature history chart.
+private struct PowerHistoryChart: View {
+    let vm: BatteryBulletViewModel
 
     @State private var chartMode: PowerChartMode = .power
-    @State private var showSleepDetails: Bool = false
 
     private enum PowerChartMode: String, CaseIterable {
         case power = "Power"
@@ -611,76 +759,73 @@ private struct SystemPowerUsagePane: View {
     }
 
     var body: some View {
-        Form {
-            // Section 1: Live Power + Calm Apple-style Swift Chart
-            Section("Live Power") {
-                HStack(spacing: 0) {
-                    powerMetricColumn(title: "Adapter", value: String(format: "%.1f W", vm.snapshot.powerFlow.wallInputWatts))
-                    Divider().frame(height: 30)
-                    powerMetricColumn(title: "System", value: String(format: "%.1f W", vm.snapshot.powerFlow.systemLoadWatts))
-                    Divider().frame(height: 30)
-                    powerMetricColumn(title: "Battery", value: String(format: "%.1f W", vm.snapshot.powerFlow.batteryPowerWatts))
-                }
-                .padding(.vertical, 4)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(chartMode == .power ? "Power Usage Over Time" : "Battery Temperature")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Picker("", selection: $chartMode) {
-                            ForEach(PowerChartMode.allCases, id: \.self) { m in
-                                Text(m.rawValue).tag(m)
-                            }
+        PaneScope {
+            let series = vm.liveSeries
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(chartMode == .power ? "Power Usage Over Time" : "Battery Temperature")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("", selection: $chartMode) {
+                        ForEach(PowerChartMode.allCases, id: \.self) { m in
+                            Text(m.rawValue).tag(m)
                         }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 170)
                     }
-
-                    if chartMode == .power {
-                        BBLineChart(
-                            series: [
-                                BBChartSeries(
-                                    id: "system",
-                                    values: vm.liveSeries.map(\.systemWatts),
-                                    color: .accentColor,
-                                    areaOpacity: 0.14
-                                ),
-                                BBChartSeries(
-                                    id: "adapter",
-                                    values: vm.liveSeries.map(\.wallWatts),
-                                    color: Color.green.opacity(0.75),
-                                    lineWidth: 1.25,
-                                    dash: [3, 3]
-                                )
-                            ],
-                            yLabel: { String(format: "%.0f W", $0) }
-                        )
-                        .frame(height: 126)
-                    } else {
-                        let minT = max(15.0, (vm.liveSeries.map(\.tempC).min() ?? 24.0) - 2.0)
-                        let maxT = max(38.0, (vm.liveSeries.map(\.tempC).max() ?? 34.0) + 2.0)
-                        BBLineChart(
-                            series: [
-                                BBChartSeries(
-                                    id: "temperature",
-                                    values: vm.liveSeries.map(\.tempC),
-                                    color: .orange,
-                                    areaOpacity: 0.14
-                                )
-                            ],
-                            yDomain: minT...maxT,
-                            yLabel: { String(format: "%.0f°C", $0) }
-                        )
-                        .frame(height: 126)
-                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 170)
                 }
-                .padding(.vertical, 2)
-            }
 
-            // Section 2: Apple Silicon Power
+                if chartMode == .power {
+                    BBLineChart(
+                        series: [
+                            BBChartSeries(
+                                id: "system",
+                                values: series.map(\.systemWatts),
+                                color: .accentColor,
+                                areaOpacity: 0.14
+                            ),
+                            BBChartSeries(
+                                id: "adapter",
+                                values: series.map(\.wallWatts),
+                                color: Color.green.opacity(0.75),
+                                lineWidth: 1.25,
+                                dash: [3, 3]
+                            )
+                        ],
+                        yLabel: { String(format: "%.0f W", $0) }
+                    )
+                    .frame(height: 126)
+                } else {
+                    let minT = max(15.0, (series.map(\.tempC).min() ?? 24.0) - 2.0)
+                    let maxT = max(38.0, (series.map(\.tempC).max() ?? 34.0) + 2.0)
+                    BBLineChart(
+                        series: [
+                            BBChartSeries(
+                                id: "temperature",
+                                values: series.map(\.tempC),
+                                color: .orange,
+                                areaOpacity: 0.14
+                            )
+                        ],
+                        yDomain: minT...maxT,
+                        yLabel: { String(format: "%.0f°C", $0) }
+                    )
+                    .frame(height: 126)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+}
+
+/// Section 2: Apple Silicon power by rail.
+private struct SiliconPowerSection: View {
+    let vm: BatteryBulletViewModel
+
+    var body: some View {
+        PaneScope(updates: .whileOnScreen) {
             Section("Apple Silicon Power") {
                 let r = vm.powerRails
                 let segments: [(String, Double, Color)] = [
@@ -732,15 +877,24 @@ private struct SystemPowerUsagePane: View {
                     }
                 }
             }
+        }
+    }
+}
 
-            // Section 3: Energy Consumers
+/// Section 3: the apps using the most energy.
+private struct EnergyConsumersSection: View {
+    let vm: BatteryBulletViewModel
+
+    var body: some View {
+        PaneScope {
             Section("Energy Consumers") {
-                if vm.topEnergyApps.isEmpty {
+                let apps = vm.topEnergyApps
+                if apps.isEmpty {
                     Text("Sampling active processes…")
                         .foregroundStyle(.secondary)
                 } else {
-                    let maxW = max(1.0, vm.topEnergyApps.map(\.estimatedWatts).max() ?? 6.0)
-                    ForEach(vm.topEnergyApps.prefix(5)) { app in
+                    let maxW = max(1.0, apps.map(\.estimatedWatts).max() ?? 6.0)
+                    ForEach(apps.prefix(5)) { app in
                         HStack(spacing: 12) {
                             Text(app.name)
                                 .lineLimit(1)
@@ -760,8 +914,18 @@ private struct SystemPowerUsagePane: View {
                     }
                 }
             }
+        }
+    }
+}
 
-            // Section 4: Sleep History
+/// Section 4: what the battery lost while the Mac slept.
+private struct SleepHistorySection: View {
+    let vm: BatteryBulletViewModel
+
+    @State private var showSleepDetails: Bool = false
+
+    var body: some View {
+        PaneScope {
             Section("Sleep History") {
                 let report = vm.sleepForensics
                 LabeledContent("Last 24 Hours") {
@@ -802,36 +966,57 @@ private struct SystemPowerUsagePane: View {
                 }
             }
         }
-        .formStyle(.grouped)
-    }
-
-    private func powerMetricColumn(title: String, value: String) -> some View {
-        VStack(spacing: 2) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(size: 16, weight: .semibold))
-                .monospacedDigit()
-        }
-        .frame(maxWidth: .infinity)
     }
 }
 
 // MARK: - Pane 3: Automation
 
 private struct SystemAutomationPane: View {
-    @ObservedObject var vm: BatteryBulletViewModel
+    let vm: BatteryBulletViewModel
 
     @State private var editingProfile: AutomationProfile? = nil
     @State private var isCreatingNew: Bool = false
 
     var body: some View {
         Form {
-            // Section 1: Automatic Switching
+            AutomaticSwitchingSection(vm: vm)
+            AdaptiveRoutineSection(vm: vm)
+            LowPowerAndSleepSection(vm: vm)
+            ProfilesSection(vm: vm, editingProfile: $editingProfile, isCreatingNew: $isCreatingNew)
+        }
+        .formStyle(.grouped)
+        .sheet(item: $editingProfile) { profile in
+            SystemProfileEditorSheet(
+                initialProfile: profile,
+                isNew: isCreatingNew,
+                currentWiFiSSID: vm.currentWiFiSSID,
+                onSave: { updated in
+                    vm.saveProfile(updated)
+                    editingProfile = nil
+                },
+                onDelete: isCreatingNew ? nil : {
+                    vm.deleteProfile(profile)
+                    editingProfile = nil
+                },
+                onCancel: {
+                    editingProfile = nil
+                }
+            )
+        }
+    }
+}
+
+/// Section 1: automatic profile switching and the profile in effect.
+private struct AutomaticSwitchingSection: View {
+    let vm: BatteryBulletViewModel
+
+    var body: some View {
+        PaneScope {
+            // Read here so that the switch follows a change made elsewhere, such as the menu bar.
+            let autoSwitch = vm.autoSwitchProfiles
             Section("Automatic Switching") {
                 Toggle("Switch Profiles Automatically", isOn: Binding(
-                    get: { vm.autoSwitchProfiles },
+                    get: { autoSwitch },
                     set: { vm.setAutoSwitchEnabled($0) }
                 ))
 
@@ -854,10 +1039,18 @@ private struct SystemAutomationPane: View {
                     }
                 }
             }
+        }
+    }
+}
 
-            // Section 2: Adaptive Routine
+/// Section 2: what the routine trainer has learned.
+private struct AdaptiveRoutineSection: View {
+    let vm: BatteryBulletViewModel
+
+    var body: some View {
+        PaneScope {
+            let pred = vm.routinePrediction
             Section {
-                let pred = vm.routinePrediction
                 LabeledContent("Typical Unplug") {
                     Text(pred.nextExpectedUnplug.map { $0.formatted(date: .omitted, time: .shortened) } ?? "Learning…")
                         .monospacedDigit()
@@ -882,12 +1075,22 @@ private struct SystemAutomationPane: View {
             } header: {
                 Text("Adaptive Routine")
             } footer: {
-                Text(vm.routinePrediction.explanation)
+                Text(pred.explanation)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+        }
+    }
+}
 
-            // Section 3: Low Power Mode & Sleep
+/// Section 3: Low Power Mode automation and the sleep-related charging switches.
+private struct LowPowerAndSleepSection: View {
+    let vm: BatteryBulletViewModel
+
+    var body: some View {
+        PaneScope {
+            // Read here so that the switches follow a change made elsewhere.
+            let sleepPolicy = vm.policy.sleepPolicy
             Section("Low Power Mode & Sleep") {
                 Toggle("Enable Low Power Mode on Battery", isOn: Binding(
                     get: { vm.lowPowerPolicy.autoEnableOnBattery },
@@ -935,22 +1138,32 @@ private struct SystemAutomationPane: View {
                 }
 
                 Toggle("Stop Charging When Sleeping", isOn: Binding(
-                    get: { vm.policy.sleepPolicy.stopChargingWhenSleeping },
+                    get: { sleepPolicy.stopChargingWhenSleeping },
                     set: { v in vm.updateSleepPolicy { $0.stopChargingWhenSleeping = v } }
                 ))
 
                 Toggle("Prevent Sleep During Discharge", isOn: Binding(
-                    get: { vm.policy.sleepPolicy.disableSleepDuringDischarge },
+                    get: { sleepPolicy.disableSleepDuringDischarge },
                     set: { v in vm.updateSleepPolicy { $0.disableSleepDuringDischarge = v } }
                 ))
 
                 Toggle("Allow Clamshell Discharge", isOn: Binding(
-                    get: { vm.policy.sleepPolicy.allowDischargeInClamshell },
+                    get: { sleepPolicy.allowDischargeInClamshell },
                     set: { v in vm.updateSleepPolicy { $0.allowDischargeInClamshell = v } }
                 ))
             }
+        }
+    }
+}
 
-            // Section 4: Profiles
+/// Section 4: the saved profiles.
+private struct ProfilesSection: View {
+    let vm: BatteryBulletViewModel
+    @Binding var editingProfile: AutomationProfile?
+    @Binding var isCreatingNew: Bool
+
+    var body: some View {
+        PaneScope {
             Section("Profiles") {
                 ForEach(vm.profiles) { profile in
                     HStack(spacing: 10) {
@@ -1008,25 +1221,6 @@ private struct SystemAutomationPane: View {
                     Label("Add Profile…", systemImage: "plus")
                 }
             }
-        }
-        .formStyle(.grouped)
-        .sheet(item: $editingProfile) { profile in
-            SystemProfileEditorSheet(
-                initialProfile: profile,
-                isNew: isCreatingNew,
-                currentWiFiSSID: vm.currentWiFiSSID,
-                onSave: { updated in
-                    vm.saveProfile(updated)
-                    editingProfile = nil
-                },
-                onDelete: isCreatingNew ? nil : {
-                    vm.deleteProfile(profile)
-                    editingProfile = nil
-                },
-                onCancel: {
-                    editingProfile = nil
-                }
-            )
         }
     }
 }
@@ -1162,23 +1356,37 @@ private struct SystemProfileEditorSheet: View {
 // MARK: - Pane 4: Battery Health
 
 private struct SystemBatteryHealthPane: View {
-    @ObservedObject var vm: BatteryBulletViewModel
-
-    @State private var trendMode: HealthTrendMode = .capacity
-    @State private var showCellVoltages: Bool = false
-
-    private enum HealthTrendMode: String, CaseIterable {
-        case capacity = "Capacity"
-        case temperature = "Temperature"
-        case resistance = "Resistance"
-    }
+    let vm: BatteryBulletViewModel
 
     var body: some View {
-        let cap = vm.snapshot.capacity
-        let latestOhm = vm.resistanceSamples.last?.milliohms
-
         Form {
-            // Section 1: Apple-Battery-Health Style Condition Table
+            BatteryConditionSection(vm: vm)
+            HealthTrendSection(vm: vm)
+            Section("Cell Balance & Calibration") {
+                CellVoltagesRow(vm: vm)
+                GuidedCalibrationRow(vm: vm)
+                LabeledContent("Export Telemetry") {
+                    HStack(spacing: 8) {
+                        Button("Export CSV…") { vm.exportTelemetry(format: .csv) }
+                            .controlSize(.small)
+                        Button("Export JSON…") { vm.exportTelemetry(format: .json) }
+                            .controlSize(.small)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// Section 1: Apple-Battery-Health style condition table.
+private struct BatteryConditionSection: View {
+    let vm: BatteryBulletViewModel
+
+    var body: some View {
+        PaneScope(updates: .whileOnScreen) {
+            let cap = vm.snapshot.capacity
+            let latestOhm = vm.resistanceSamples.last?.milliohms
             Section("Condition") {
                 LabeledContent("Battery Condition") {
                     HStack(spacing: 6) {
@@ -1233,8 +1441,24 @@ private struct SystemBatteryHealthPane: View {
                     }
                 }
             }
+        }
+    }
+}
 
-            // Section 2: 14-Day Trend
+/// Section 2: the 14-day capacity, temperature or resistance trend.
+private struct HealthTrendSection: View {
+    let vm: BatteryBulletViewModel
+
+    @State private var trendMode: HealthTrendMode = .capacity
+
+    private enum HealthTrendMode: String, CaseIterable {
+        case capacity = "Capacity"
+        case temperature = "Temperature"
+        case resistance = "Resistance"
+    }
+
+    var body: some View {
+        PaneScope {
             Section("14-Day Trend") {
                 VStack(alignment: .leading, spacing: 8) {
                     Picker("", selection: $trendMode) {
@@ -1252,62 +1476,7 @@ private struct SystemBatteryHealthPane: View {
                 }
                 .padding(.vertical, 4)
             }
-
-            // Section 3: Cell Balance & Calibration
-            Section("Cell Balance & Calibration") {
-                let cells = vm.snapshot.cells.cellMillivolts
-                let delta = vm.snapshot.cells.imbalanceMillivolts
-
-                DisclosureGroup("Individual Cell Voltages (Δ\(delta) mV)", isExpanded: $showCellVoltages) {
-                    if cells.isEmpty {
-                        Text("Per-cell sensors unavailable on this Mac.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(Array(cells.enumerated()), id: \.offset) { idx, mv in
-                            LabeledContent("Cell \(idx + 1)") {
-                                Text("\(mv) mV")
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        LabeledContent("Pack Total") {
-                            Text("\(vm.snapshot.cells.packVoltageMillivolts) mV (\(BBFormat.volts(Double(vm.snapshot.cells.packVoltageMillivolts) / 1000.0)))")
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    LabeledContent("Guided Calibration") {
-                        if vm.calibration.isRunning {
-                            Button("Cancel") { vm.cancelCalibration() }
-                                .controlSize(.small)
-                        } else {
-                            Button("Start Calibration") { vm.startCalibration() }
-                                .controlSize(.small)
-                        }
-                    }
-                    Text(vm.calibration.statusMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if vm.calibration.isRunning {
-                        ProgressView(value: vm.calibration.progressPercent, total: 100)
-                    }
-                }
-
-                LabeledContent("Export Telemetry") {
-                    HStack(spacing: 8) {
-                        Button("Export CSV…") { vm.exportTelemetry(format: .csv) }
-                            .controlSize(.small)
-                        Button("Export JSON…") { vm.exportTelemetry(format: .json) }
-                            .controlSize(.small)
-                    }
-                }
-            }
         }
-        .formStyle(.grouped)
     }
 
     @ViewBuilder
@@ -1372,25 +1541,97 @@ private struct SystemBatteryHealthPane: View {
     }
 }
 
+/// Section 3, first row: the individual cell voltages.
+private struct CellVoltagesRow: View {
+    let vm: BatteryBulletViewModel
+
+    @State private var showCellVoltages: Bool = false
+
+    var body: some View {
+        PaneScope(updates: .whileOnScreen) {
+            let pack = vm.snapshot.cells
+            let cells = pack.cellMillivolts
+            let delta = pack.imbalanceMillivolts
+
+            DisclosureGroup("Individual Cell Voltages (Δ\(delta) mV)", isExpanded: $showCellVoltages) {
+                if cells.isEmpty {
+                    Text("Per-cell sensors unavailable on this Mac.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(cells.enumerated()), id: \.offset) { idx, mv in
+                        LabeledContent("Cell \(idx + 1)") {
+                            Text("\(mv) mV")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    LabeledContent("Pack Total") {
+                        Text("\(pack.packVoltageMillivolts) mV (\(BBFormat.volts(Double(pack.packVoltageMillivolts) / 1000.0)))")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Section 3, second row: guided calibration and its progress.
+private struct GuidedCalibrationRow: View {
+    let vm: BatteryBulletViewModel
+
+    var body: some View {
+        PaneScope {
+            VStack(alignment: .leading, spacing: 6) {
+                LabeledContent("Guided Calibration") {
+                    if vm.calibration.isRunning {
+                        Button("Cancel") { vm.cancelCalibration() }
+                            .controlSize(.small)
+                    } else {
+                        Button("Start Calibration") { vm.startCalibration() }
+                            .controlSize(.small)
+                    }
+                }
+                Text(vm.calibration.statusMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if vm.calibration.isRunning {
+                    ProgressView(value: vm.calibration.progressPercent, total: 100)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Pane 5: General
 
 private struct SystemGeneralPane: View {
-    @ObservedObject var vm: BatteryBulletViewModel
-
-    @State private var showNotificationOptions: Bool = false
-    @State private var showSMCKeys: Bool = false
-    @State private var showCLIReference: Bool = false
+    let vm: BatteryBulletViewModel
 
     var body: some View {
-        let caps = vm.daemonStatus.smcCapabilities.detectedSMCKeys.isEmpty
-            ? vm.snapshot.smcCapabilities
-            : vm.daemonStatus.smcCapabilities
-
         Form {
-            // Section 1: Appearance
+            AppearanceSection(vm: vm)
+            StartupAndShortcutsSection(vm: vm)
+            PrivilegedHelperSection(vm: vm)
+            ConflictsAndReferenceSection(vm: vm)
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// Section 1: theme, menu bar style and a live preview of the menu bar item.
+private struct AppearanceSection: View {
+    let vm: BatteryBulletViewModel
+
+    var body: some View {
+        PaneScope {
+            // Read here so that the pickers follow a change made elsewhere.
+            let theme = vm.appTheme
+            let style = vm.menuBarStyle
             Section("Appearance") {
                 Picker("Interface Theme", selection: Binding(
-                    get: { vm.appTheme },
+                    get: { theme },
                     set: { vm.setAppTheme($0) }
                 )) {
                     ForEach(AppTheme.allCases) { theme in
@@ -1398,31 +1639,52 @@ private struct SystemGeneralPane: View {
                     }
                 }
 
-                Picker("Menu Bar Display", selection: $vm.menuBarStyle) {
+                Picker("Menu Bar Display", selection: Binding(
+                    get: { style },
+                    set: { vm.menuBarStyle = $0 }
+                )) {
                     ForEach(MenuBarStyle.allCases, id: \.self) { style in
                         Text(style.displayName).tag(style)
                     }
                 }
 
-                LabeledContent("Menu Bar Preview") {
-                    MenuBarLabelView(
-                        style: vm.menuBarStyle,
-                        snapshot: vm.snapshot,
-                        controlState: vm.effectiveControlState,
-                        isPreview: false
-                    )
+                // Follows telemetry, so it is a part of its own.
+                PaneScope(updates: .whileOnScreen) {
+                    LabeledContent("Menu Bar Preview") {
+                        MenuBarLabelView(
+                            style: vm.menuBarStyle,
+                            snapshot: vm.snapshot,
+                            controlState: vm.effectiveControlState,
+                            isPreview: false
+                        )
+                    }
                 }
             }
+        }
+    }
+}
 
-            // Section 2: Startup & Shortcuts
+/// Section 2: launch at login, the floating HUD and notification choices.
+private struct StartupAndShortcutsSection: View {
+    let vm: BatteryBulletViewModel
+
+    @State private var showNotificationOptions: Bool = false
+
+    var body: some View {
+        PaneScope {
+            // Read here so that the switches follow a change made elsewhere, and so that the
+            // disclosure group's content, which SwiftUI builds later, uses values already read.
+            let launchAtLogin = vm.launchAtLoginEnabled
+            let hudHotkey = vm.hudHotkeyEnabled
+            let prefs = vm.notificationPrefs
             Section("Startup & Shortcuts") {
                 Toggle("Launch at Login", isOn: Binding(
-                    get: { vm.launchAtLoginEnabled },
+                    get: { launchAtLogin },
                     set: { vm.setLaunchAtLogin($0) }
                 ))
 
                 Toggle("Floating Power HUD Hotkey (⌘⇧B)", isOn: Binding(
-                    get: { vm.hudHotkeyEnabled },
+                    get: { hudHotkey },
                     set: { vm.setHUDHotkeyEnabled($0) }
                 ))
 
@@ -1435,38 +1697,38 @@ private struct SystemGeneralPane: View {
 
                 DisclosureGroup("Notification Alerts", isExpanded: $showNotificationOptions) {
                     Toggle("Enable Smart Notifications", isOn: Binding(
-                        get: { vm.notificationPrefs.enabled },
+                        get: { prefs.enabled },
                         set: { v in vm.updateNotificationPrefs { $0.enabled = v } }
                     ))
                     Toggle("Throttled USB-C Cable", isOn: Binding(
-                        get: { vm.notificationPrefs.throttledCableAlert },
+                        get: { prefs.throttledCableAlert },
                         set: { v in vm.updateNotificationPrefs { $0.throttledCableAlert = v } }
                     ))
-                    .disabled(!vm.notificationPrefs.enabled)
+                    .disabled(!prefs.enabled)
 
                     Toggle("Heat Protection Paused Charging", isOn: Binding(
-                        get: { vm.notificationPrefs.heatGuardAlert },
+                        get: { prefs.heatGuardAlert },
                         set: { v in vm.updateNotificationPrefs { $0.heatGuardAlert = v } }
                     ))
-                    .disabled(!vm.notificationPrefs.enabled)
+                    .disabled(!prefs.enabled)
 
                     Toggle("High Energy Usage on Battery", isOn: Binding(
-                        get: { vm.notificationPrefs.runawayHogAlert },
+                        get: { prefs.runawayHogAlert },
                         set: { v in vm.updateNotificationPrefs { $0.runawayHogAlert = v } }
                     ))
-                    .disabled(!vm.notificationPrefs.enabled)
+                    .disabled(!prefs.enabled)
 
                     Toggle("Travel Pre-Charge Started", isOn: Binding(
-                        get: { vm.notificationPrefs.travelTopUpAlert },
+                        get: { prefs.travelTopUpAlert },
                         set: { v in vm.updateNotificationPrefs { $0.travelTopUpAlert = v } }
                     ))
-                    .disabled(!vm.notificationPrefs.enabled)
+                    .disabled(!prefs.enabled)
 
                     Toggle("Connected Accessory Battery Low", isOn: Binding(
-                        get: { vm.notificationPrefs.lowDeviceBatteryAlert },
+                        get: { prefs.lowDeviceBatteryAlert },
                         set: { v in vm.updateNotificationPrefs { $0.lowDeviceBatteryAlert = v } }
                     ))
-                    .disabled(!vm.notificationPrefs.enabled)
+                    .disabled(!prefs.enabled)
 
                     HStack {
                         Spacer()
@@ -1477,8 +1739,22 @@ private struct SystemGeneralPane: View {
                     }
                 }
             }
+        }
+    }
+}
 
-            // Section 3: Privileged Helper
+/// Section 3: the privileged helper, its backend and the SMC keys it found.
+private struct PrivilegedHelperSection: View {
+    let vm: BatteryBulletViewModel
+
+    @State private var showSMCKeys: Bool = false
+
+    var body: some View {
+        PaneScope {
+            let caps = vm.daemonStatus.smcCapabilities.detectedSMCKeys.isEmpty
+                ? vm.snapshot.smcCapabilities
+                : vm.daemonStatus.smcCapabilities
+
             Section("Privileged Helper") {
                 LabeledContent("Helper Status") {
                     HStack(spacing: 6) {
@@ -1530,10 +1806,21 @@ private struct SystemGeneralPane: View {
                     }
                 }
             }
+        }
+    }
+}
 
-            // Section 4: Conflicts & Automation
+/// Section 4: conflicting power managers and the command-line reference.
+private struct ConflictsAndReferenceSection: View {
+    let vm: BatteryBulletViewModel
+
+    @State private var showCLIReference: Bool = false
+
+    var body: some View {
+        PaneScope {
+            let conflicts = vm.conflicts
             Section("Conflicts & Automation") {
-                if vm.conflicts.isEmpty {
+                if conflicts.isEmpty {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
@@ -1541,7 +1828,7 @@ private struct SystemGeneralPane: View {
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    ForEach(vm.conflicts) { item in
+                    ForEach(conflicts) { item in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 Image(systemName: "exclamationmark.triangle.fill")
@@ -1572,7 +1859,6 @@ private struct SystemGeneralPane: View {
                 }
             }
         }
-        .formStyle(.grouped)
     }
 
     private func cliRow(_ label: String, _ command: String) -> some View {

@@ -5,7 +5,7 @@ import BatteryBulletIntelligence
 /// Dashboard Tab 3: Auto-Switching Smart Profiles, Adaptive Routine Trainer,
 /// Auto Low Power Mode, Profile Editor Sheet & Sleep/Clamshell Policies
 public struct AutomationTabView: View {
-    @ObservedObject public var vm: BatteryBulletViewModel
+    public var vm: BatteryBulletViewModel
 
     @State private var editingProfile: AutomationProfile? = nil
     @State private var isCreatingNew: Bool = false
@@ -14,18 +14,21 @@ public struct AutomationTabView: View {
         self.vm = vm
     }
 
+    // Each card reads the model in a `PaneScope` of its own, so a change re-evaluates the cards that
+    // show it and not the whole tab. Cards that show telemetry are paused while the tab is kept
+    // off screen by the dashboard's `PaneDeck`.
     public var body: some View {
         ScrollView {
             VStack(spacing: 14) {
                 // 1. Active Match Context Banner + Auto-Switch Master Toggle & Manual Pin Badge
-                activeMatchBanner
+                PaneScope(updates: .whileOnScreen) { activeMatchBanner }
 
                 // 2. Two-Column v2.0 Intelligence Row: Adaptive Routine Trainer + Auto Low Power Mode
                 HStack(alignment: .top, spacing: 14) {
-                    routineTrainerCard
+                    PaneScope { routineTrainerCard }
                         .frame(maxWidth: .infinity)
 
-                    lowPowerModeCard
+                    PaneScope { lowPowerModeCard }
                         .frame(width: 328)
                 }
 
@@ -62,14 +65,16 @@ public struct AutomationTabView: View {
                     .buttonStyle(PrimarySignalButtonStyle())
                 }
 
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                    ForEach(vm.profiles) { profile in
-                        profileCard(profile)
+                PaneScope {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                        ForEach(vm.profiles) { profile in
+                            profileCard(profile)
+                        }
                     }
                 }
 
                 // 4. Sleep & Clamshell Policy Card
-                sleepPolicyCard
+                PaneScope { sleepPolicyCard }
             }
             .padding(16)
         }

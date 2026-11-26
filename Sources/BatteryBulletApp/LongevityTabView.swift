@@ -4,7 +4,7 @@ import BatteryBulletCore
 /// Dashboard Tab 4: Longevity Score & Grade, Capacity Bars, Health/Thermal Trend charts,
 /// Pack DC Internal Resistance (mΩ), Stress Audit, Cycle-to-80% Projection, Recommendations & Export
 public struct LongevityTabView: View {
-    @ObservedObject public var vm: BatteryBulletViewModel
+    public var vm: BatteryBulletViewModel
 
     public init(vm: BatteryBulletViewModel) {
         self.vm = vm
@@ -19,41 +19,44 @@ public struct LongevityTabView: View {
         }
     }
 
+    // Each card reads the model in a `PaneScope` of its own, so a change re-evaluates the cards that
+    // show it and not the whole tab. Cards that show telemetry are paused while the tab is kept
+    // off screen by the dashboard's `PaneDeck`.
     public var body: some View {
         ScrollView {
             VStack(spacing: 14) {
                 // 1. Hero Longevity Score & Grade + Capacity Breakdown
                 HStack(alignment: .top, spacing: 14) {
-                    longevityScoreHeroCard
+                    PaneScope { longevityScoreHeroCard }
                         .frame(width: 310)
 
-                    capacityBreakdownCard
+                    PaneScope(updates: .whileOnScreen) { capacityBreakdownCard }
                         .frame(maxWidth: .infinity)
                 }
 
                 // 2. Health & Thermal Trend Chart
-                healthAndThermalTrendCard
+                PaneScope { healthAndThermalTrendCard }
 
                 // 3. Pack DC Internal Resistance (mΩ) + Cycle-to-80% Projection
                 HStack(alignment: .top, spacing: 14) {
-                    internalResistanceCard
+                    PaneScope { internalResistanceCard }
                         .frame(maxWidth: .infinity)
 
-                    cycleProjectionCard
+                    PaneScope { cycleProjectionCard }
                         .frame(width: 330)
                 }
 
                 // 4. Stress Audit + Calibration History & Export
                 HStack(alignment: .top, spacing: 14) {
-                    stressAuditCard
+                    PaneScope { stressAuditCard }
                         .frame(maxWidth: .infinity)
 
-                    calibrationHistoryAndExportCard
+                    PaneScope { calibrationHistoryAndExportCard }
                         .frame(width: 330)
                 }
 
                 // 5. Personalized Longevity Insights
-                recommendationsCard
+                PaneScope { recommendationsCard }
             }
             .padding(16)
         }

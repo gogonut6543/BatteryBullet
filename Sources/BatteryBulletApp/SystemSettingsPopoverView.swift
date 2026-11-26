@@ -5,7 +5,7 @@ import BatteryBulletCore
 /// Authentic macOS Control Center style Battery popover (300pt wide).
 /// Calm, native SF Pro typography, semantic macOS colors, zero decorative borders or badges.
 public struct SystemSettingsPopoverView: View {
-    @ObservedObject public var vm: BatteryBulletViewModel
+    public var vm: BatteryBulletViewModel
     public var onOpenDashboard: () -> Void
     public var isSnapshot: Bool
 

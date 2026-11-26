@@ -4,38 +4,41 @@ import BatteryBulletCore
 /// Dashboard Tab 5: Privileged Helper Daemon Card, Launch at Login & Floating HUD (⌘⇧B),
 /// Smart Native Notifications, Conflict Detector Panel, Menu Bar Style Picker & CLI/Shortcuts Hub
 public struct SystemDaemonTabView: View {
-    @ObservedObject public var vm: BatteryBulletViewModel
+    public var vm: BatteryBulletViewModel
 
     public init(vm: BatteryBulletViewModel) {
         self.vm = vm
     }
 
+    // Each card reads the model in a `PaneScope` of its own, so a change re-evaluates the cards that
+    // show it and not the whole tab. Cards that show telemetry are paused while the tab is kept
+    // off screen by the dashboard's `PaneDeck`.
     public var body: some View {
         ScrollView {
             VStack(spacing: 14) {
                 // 1. Privileged Helper Daemon & SMC Capabilities
-                daemonAndSMCCard
+                PaneScope(updates: .whileOnScreen) { daemonAndSMCCard }
 
                 // 2. Launch at Login + Floating HUD (⌘⇧B) & Smart Native Notifications
                 HStack(alignment: .top, spacing: 14) {
-                    launchAndHUDCard
+                    PaneScope { launchAndHUDCard }
                         .frame(width: 340)
 
-                    smartNotificationsCard
+                    PaneScope { smartNotificationsCard }
                         .frame(maxWidth: .infinity)
                 }
 
                 // 3. Conflict Detector Panel
-                conflictDetectorCard
+                PaneScope { conflictDetectorCard }
 
                 // 4. Interface Theme Switcher (System Settings <-> Studio Instrument)
-                interfaceThemePickerCard
+                PaneScope { interfaceThemePickerCard }
 
                 // 5. Menu Bar Visual Style Picker
-                menuBarStylePickerCard
+                PaneScope(updates: .whileOnScreen) { menuBarStylePickerCard }
 
                 // 6. CLI & Apple Shortcuts / Raycast Hub
-                cliAndShortcutsHubCard
+                PaneScope { cliAndShortcutsHubCard }
             }
             .padding(16)
         }
@@ -445,7 +448,10 @@ public struct SystemDaemonTabView: View {
     // MARK: - 5. Menu Bar Visual Style Picker
 
     private var menuBarStylePickerCard: some View {
-        InstrumentCard(padding: 15) {
+        let snapshot = vm.snapshot
+        let controlState = vm.effectiveControlState
+
+        return InstrumentCard(padding: 15) {
             VStack(alignment: .leading, spacing: 11) {
                 CardHeaderRow(
                     title: "DYNAMIC MENU BAR INSTRUMENT STYLE",
@@ -468,8 +474,8 @@ public struct SystemDaemonTabView: View {
                                         .frame(height: 30)
                                     MenuBarLabelView(
                                         style: style,
-                                        snapshot: vm.snapshot,
-                                        controlState: vm.effectiveControlState,
+                                        snapshot: snapshot,
+                                        controlState: controlState,
                                         isPreview: true
                                     )
                                     .scaleEffect(0.88)

@@ -3,7 +3,7 @@ import BatteryBulletCore
 
 /// Tactile 390pt Menu Bar Instrument Popover ("Apple meets Teenage Engineering")
 public struct MenuBarPopoverView: View {
-    @ObservedObject public var vm: BatteryBulletViewModel
+    public var vm: BatteryBulletViewModel
     public var onOpenDashboard: () -> Void
     public var staticPhase: Double?
 

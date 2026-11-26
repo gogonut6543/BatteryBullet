@@ -385,7 +385,7 @@ private final class FloatingHUDState: ObservableObject {
 // MARK: - Teenage-Engineering Miniature Telemetry Strip View
 
 public struct FloatingHUDView: View {
-    @ObservedObject public var vm: BatteryBulletViewModel
+    public var vm: BatteryBulletViewModel
     @ObservedObject private var hudState: FloatingHUDState
     private let onToggleExpand: () -> Void
     private let onClose: () -> Void

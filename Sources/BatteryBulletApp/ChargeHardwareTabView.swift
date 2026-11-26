@@ -5,7 +5,7 @@ import BatteryBulletCore
 /// Cool-Charge Acoustic Fan Curve, MagSafe LED, USB-C Charger Fingerprint,
 /// 5-PDO Rail Matrix, 3-Cell Voltage Balance & 6-Stage Calibration Wizard
 public struct ChargeHardwareTabView: View {
-    @ObservedObject public var vm: BatteryBulletViewModel
+    public var vm: BatteryBulletViewModel
 
     @State private var dischargeTarget: Double = 60
     @State private var chargerNameDraft: String = ""
@@ -15,41 +15,44 @@ public struct ChargeHardwareTabView: View {
         self.vm = vm
     }
 
+    // Each card reads the model in a `PaneScope` of its own, so a change re-evaluates the cards that
+    // show it and not the whole tab. Cards that show telemetry are paused while the tab is kept
+    // off screen by the dashboard's `PaneDeck`.
     public var body: some View {
         ScrollView {
             VStack(spacing: 14) {
                 // Row 1: Precision Charge Limit & Sailing + Heat Protection & Active Discharge
                 HStack(alignment: .top, spacing: 14) {
-                    chargeLimitAndSailingCard
+                    PaneScope(updates: .whileOnScreen) { chargeLimitAndSailingCard }
                         .frame(maxWidth: .infinity)
 
-                    heatAndDischargeCard
+                    PaneScope(updates: .whileOnScreen) { heatAndDischargeCard }
                         .frame(width: 328)
                 }
 
                 // Row 2: Cool-Charge Acoustic Fan Curve + MagSafe LED Hardware Switch
                 HStack(alignment: .top, spacing: 14) {
-                    coolChargeFanCard
+                    PaneScope(updates: .whileOnScreen) { coolChargeFanCard }
                         .frame(maxWidth: .infinity)
 
-                    magSafeLEDCard
+                    PaneScope { magSafeLEDCard }
                         .frame(width: 328)
                 }
 
                 // Row 3: USB-C Charger & Cable Fingerprint + 3-Cell Voltage Balance Meter
                 HStack(alignment: .top, spacing: 14) {
-                    chargerFingerprintCard
+                    PaneScope { chargerFingerprintCard }
                         .frame(maxWidth: .infinity)
 
-                    cellBalanceCard
+                    PaneScope(updates: .whileOnScreen) { cellBalanceCard }
                         .frame(width: 328)
                 }
 
                 // Row 4: USB-PD Voltage/Current Rail Matrix
-                usbPDMatrixCard
+                PaneScope(updates: .whileOnScreen) { usbPDMatrixCard }
 
                 // Row 5: Guided 6-Stage Calibration Wizard
-                calibrationWizardCard
+                PaneScope { calibrationWizardCard }
             }
             .padding(16)
         }
@@ -298,6 +301,7 @@ public struct ChargeHardwareTabView: View {
         let minRPM = max(1200.0, vm.snapshot.fan.rpmMin)
         let maxRPM = max(minRPM + 500, vm.snapshot.fan.rpmMax)
         let clampedTarget = min(maxRPM, max(minRPM, Double(vm.fanControl.targetRPM)))
+        let liveRPM = vm.snapshot.fan.rpmActual
 
         return InstrumentCard(
             padding: 15,
@@ -333,7 +337,7 @@ public struct ChargeHardwareTabView: View {
                 // Live RPM Bar with Target Marker
                 VStack(spacing: 5) {
                     GeometryReader { geo in
-                        let liveFrac = min(1.0, max(0.02, vm.snapshot.fan.rpmActual / maxRPM))
+                        let liveFrac = min(1.0, max(0.02, liveRPM / maxRPM))
                         let targetFrac = min(1.0, max(0.02, clampedTarget / maxRPM))
                         ZStack(alignment: .leading) {
                             RoundedRectangle(cornerRadius: 4).fill(BBColors.recessedWell)
@@ -707,6 +711,7 @@ public struct ChargeHardwareTabView: View {
 
     private var usbPDMatrixCard: some View {
         let profiles = vm.snapshot.adapter.pdoProfiles
+        let activePDOIndex = vm.snapshot.adapter.activePDOIndex
 
         return InstrumentCard(padding: 15) {
             VStack(alignment: .leading, spacing: 11) {
@@ -734,7 +739,7 @@ public struct ChargeHardwareTabView: View {
                 } else {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: min(5, max(2, profiles.count))), spacing: 7) {
                         ForEach(profiles) { pdo in
-                            let active = pdo.isActive || pdo.index == vm.snapshot.adapter.activePDOIndex
+                            let active = pdo.isActive || pdo.index == activePDOIndex
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 4) {
                                     Text("PDO \(pdo.index + 1)")

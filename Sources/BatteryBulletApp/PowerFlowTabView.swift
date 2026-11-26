@@ -4,7 +4,7 @@ import BatteryBulletCore
 /// Dashboard Tab 1: Live Power Flow Schematic, Apple Silicon Power Rail Breakdown,
 /// Oscilloscope Charts, Energy Hogs, Thermal/Fan Rack & Sleep Forensics Detective
 public struct PowerFlowTabView: View {
-    @ObservedObject public var vm: BatteryBulletViewModel
+    public var vm: BatteryBulletViewModel
     public var staticPhase: Double?
 
     @State private var chartMode: OscilloscopeMode = .watts
@@ -19,92 +19,101 @@ public struct PowerFlowTabView: View {
         self.staticPhase = staticPhase
     }
 
+    // Each card reads the model in a `PaneScope` of its own, so a change re-evaluates the cards that
+    // show it and not the whole tab. Cards that show telemetry are paused while the tab is kept
+    // off screen by the dashboard's `PaneDeck`.
     public var body: some View {
         ScrollView {
             VStack(spacing: 14) {
                 // 1. Hero Live Power Flow Schematic
-                InstrumentCard(padding: 15, showDotGrid: true) {
-                    VStack(spacing: 13) {
-                        PowerFlowDiagramView(
-                            snapshot: vm.snapshot,
-                            policy: vm.policy,
-                            compact: false,
-                            staticPhase: staticPhase
-                        )
-
-                        Divider().overlay(BBColors.hairline)
-
-                        // Instantaneous 5-Metric Strip
-                        HStack(spacing: 0) {
-                            MetricReadout(
-                                label: "WALL INPUT",
-                                value: String(format: "%.1f", vm.snapshot.powerFlow.wallInputWatts),
-                                unit: "W",
-                                accent: BBColors.bypassEmerald,
-                                valueSize: 17
-                            )
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                            MetricReadout(
-                                label: "SYSTEM LOAD",
-                                value: String(format: "%.1f", vm.snapshot.powerFlow.systemLoadWatts),
-                                unit: "W",
-                                accent: BBColors.voltageCyan,
-                                valueSize: 17
-                            )
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                            MetricReadout(
-                                label: "BATTERY NET",
-                                value: String(format: "%+.1f", vm.snapshot.powerFlow.batteryPowerWatts),
-                                unit: "W",
-                                accent: abs(vm.snapshot.powerFlow.batteryPowerWatts) < 0.3
-                                    ? BBColors.bypassEmerald
-                                    : (vm.snapshot.powerFlow.batteryPowerWatts > 0 ? BBColors.signalOrange : BBColors.thermalAmber),
-                                valueSize: 17
-                            )
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                            MetricReadout(
-                                label: "DC-IN RAIL",
-                                value: String(format: "%.1f", max(vm.snapshot.powerFlow.inputVoltageVolts, vm.snapshot.adapter.negotiatedVoltageVolts)),
-                                unit: "V",
-                                accent: BBColors.textPrimary,
-                                valueSize: 17
-                            )
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                            MetricReadout(
-                                label: "PACK TEMP",
-                                value: String(format: "%.1f", vm.snapshot.thermals.batteryTempC),
-                                unit: "°C",
-                                accent: BBColors.color(for: vm.snapshot.thermals.thermalState),
-                                valueSize: 17
-                            )
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                }
+                PaneScope(updates: .whileOnScreen) { powerFlowHeroCard }
 
                 // 2. Apple Silicon Power Rail Breakdown (CPU / GPU / ANE / DRAM / Other)
-                powerRailBreakdownCard
+                PaneScope(updates: .whileOnScreen) { powerRailBreakdownCard }
 
                 // 3. Multi-Series Live Oscilloscope
-                oscilloscopeCard
+                PaneScope { oscilloscopeCard }
 
                 // 4. Two-Column Telemetry Rack: Energy Hogs + Thermal/Fan Sensors
                 HStack(alignment: .top, spacing: 14) {
-                    energyHogsCard
+                    PaneScope { energyHogsCard }
                         .frame(maxWidth: .infinity)
 
-                    thermalAndFanCard
+                    PaneScope(updates: .whileOnScreen) { thermalAndFanCard }
                         .frame(width: 298)
                 }
 
                 // 5. Overnight Vampire-Drain Detective (Sleep Forensics)
-                sleepForensicsCard
+                PaneScope { sleepForensicsCard }
             }
             .padding(16)
+        }
+    }
+
+    // MARK: - Hero Live Power Flow Schematic
+
+    private var powerFlowHeroCard: some View {
+        InstrumentCard(padding: 15, showDotGrid: true) {
+            VStack(spacing: 13) {
+                PowerFlowDiagramView(
+                    snapshot: vm.snapshot,
+                    policy: vm.policy,
+                    compact: false,
+                    staticPhase: staticPhase
+                )
+
+                Divider().overlay(BBColors.hairline)
+
+                // Instantaneous 5-Metric Strip
+                HStack(spacing: 0) {
+                    MetricReadout(
+                        label: "WALL INPUT",
+                        value: String(format: "%.1f", vm.snapshot.powerFlow.wallInputWatts),
+                        unit: "W",
+                        accent: BBColors.bypassEmerald,
+                        valueSize: 17
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    MetricReadout(
+                        label: "SYSTEM LOAD",
+                        value: String(format: "%.1f", vm.snapshot.powerFlow.systemLoadWatts),
+                        unit: "W",
+                        accent: BBColors.voltageCyan,
+                        valueSize: 17
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    MetricReadout(
+                        label: "BATTERY NET",
+                        value: String(format: "%+.1f", vm.snapshot.powerFlow.batteryPowerWatts),
+                        unit: "W",
+                        accent: abs(vm.snapshot.powerFlow.batteryPowerWatts) < 0.3
+                            ? BBColors.bypassEmerald
+                            : (vm.snapshot.powerFlow.batteryPowerWatts > 0 ? BBColors.signalOrange : BBColors.thermalAmber),
+                        valueSize: 17
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    MetricReadout(
+                        label: "DC-IN RAIL",
+                        value: String(format: "%.1f", max(vm.snapshot.powerFlow.inputVoltageVolts, vm.snapshot.adapter.negotiatedVoltageVolts)),
+                        unit: "V",
+                        accent: BBColors.textPrimary,
+                        valueSize: 17
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    MetricReadout(
+                        label: "PACK TEMP",
+                        value: String(format: "%.1f", vm.snapshot.thermals.batteryTempC),
+                        unit: "°C",
+                        accent: BBColors.color(for: vm.snapshot.thermals.thermalState),
+                        valueSize: 17
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
         }
     }
 
@@ -400,6 +409,7 @@ public struct PowerFlowTabView: View {
 
     private var thermalAndFanCard: some View {
         let sortedSensors = vm.snapshot.thermals.sensorTempsC.sorted { $0.key < $1.key }
+        let fanPercentOfMax = vm.snapshot.fan.percentOfMax
 
         return InstrumentCard(padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
@@ -441,11 +451,11 @@ public struct PowerFlowTabView: View {
                     }
 
                     GeometryReader { geo in
-                        let frac = min(1.0, max(0.02, vm.snapshot.fan.percentOfMax / 100.0))
+                        let frac = min(1.0, max(0.02, fanPercentOfMax / 100.0))
                         ZStack(alignment: .leading) {
                             RoundedRectangle(cornerRadius: 3).fill(BBColors.recessedWell)
                             RoundedRectangle(cornerRadius: 3)
-                                .fill(vm.snapshot.fan.percentOfMax > 65 ? BBColors.signalOrange : BBColors.voltageCyan)
+                                .fill(fanPercentOfMax > 65 ? BBColors.signalOrange : BBColors.voltageCyan)
                                 .frame(width: geo.size.width * frac)
                         }
                     }

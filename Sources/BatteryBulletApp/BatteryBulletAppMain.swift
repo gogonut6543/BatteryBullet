@@ -433,7 +433,7 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
 struct BatteryBulletSwiftUIApp: App {
     @NSApplicationDelegateAdaptor(BatteryBulletAppDelegate.self) private var appDelegate
-    @StateObject private var vm: BatteryBulletViewModel
+    @State private var vm: BatteryBulletViewModel
 
     init() {
         let opts = AppLaunchOptions.current
@@ -442,7 +442,7 @@ struct BatteryBulletSwiftUIApp: App {
             ?? .systemSettings
         let defaultTab: DashboardTab = opts.initialTab ?? (resolvedTheme == .systemSettings ? .charge : .power)
 
-        _vm = StateObject(wrappedValue: BatteryBulletViewModel(
+        _vm = State(initialValue: BatteryBulletViewModel(
             demoMode: opts.demoMode,
             initialTab: defaultTab,
             startPolling: true,
@@ -459,11 +459,11 @@ struct BatteryBulletSwiftUIApp: App {
         MenuBarExtra {
             MenuBarPopoverContainer(vm: vm, appDelegate: appDelegate)
         } label: {
-            MenuBarLabelView(
+            MenuBarStatusLabel(
+                vm: vm,
                 style: vm.menuBarStyle,
                 snapshot: vm.snapshot,
-                controlState: vm.effectiveControlState,
-                isPreview: false
+                controlState: vm.effectiveControlState
             )
             .onAppear {
                 appDelegate.bindStartup(viewModel: vm)
@@ -473,10 +473,32 @@ struct BatteryBulletSwiftUIApp: App {
     }
 }
 
+/// The menu bar item.
+///
+/// It depends on the three values it shows in two ways: they are passed in from the scene body,
+/// as they always were, and its own body reads them from the model. A menu bar label is redrawn
+/// either when the scene body that builds it is re-evaluated or when the label's own body is, and
+/// the item has to stay current in both cases.
+private struct MenuBarStatusLabel: View {
+    let vm: BatteryBulletViewModel
+    let style: MenuBarStyle
+    let snapshot: BatteryTelemetrySnapshot
+    let controlState: DaemonControlState
+
+    var body: some View {
+        MenuBarLabelView(
+            style: vm.menuBarStyle,
+            snapshot: vm.snapshot,
+            controlState: vm.effectiveControlState,
+            isPreview: false
+        )
+    }
+}
+
 /// Root view hosted inside our AppKit-owned Dashboard `NSWindow`.
 /// Destroyed completely (along with its `NSHostingController`) on close.
 private struct DashboardRootContentView: View {
-    @ObservedObject var vm: BatteryBulletViewModel
+    let vm: BatteryBulletViewModel
     let appDelegate: BatteryBulletAppDelegate
 
     var body: some View {
@@ -498,7 +520,7 @@ private struct DashboardRootContentView: View {
 
 /// Helper container inside MenuBarExtra switching live between Control Center & Studio Instrument popovers.
 private struct MenuBarPopoverContainer: View {
-    @ObservedObject var vm: BatteryBulletViewModel
+    let vm: BatteryBulletViewModel
     let appDelegate: BatteryBulletAppDelegate
 
     var body: some View {
