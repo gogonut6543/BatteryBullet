@@ -113,7 +113,8 @@ public struct PowerFlowTabView: View {
 
     private var powerRailBreakdownCard: some View {
         let r = vm.powerRails
-        let total = max(0.1, r.totalWatts > 0.05 ? r.totalWatts : (r.cpuWatts + r.gpuWatts + r.aneWatts + r.dramWatts + r.otherWatts))
+        let railSum = max(0, r.cpuWatts) + max(0, r.gpuWatts) + max(0, r.aneWatts) + max(0, r.dramWatts) + max(0, r.otherWatts)
+        let total = max(0.1, max(r.totalWatts, railSum))
         let segments: [(String, Double, Color)] = [
             ("CPU", max(0, r.cpuWatts), BBColors.signalOrange),
             ("GPU", max(0, r.gpuWatts), BBColors.voltageCyan),
@@ -133,17 +134,25 @@ public struct PowerFlowTabView: View {
                     InstrumentPill(String(format: "%.1fW TOTAL", total), color: BBColors.voltageCyan, showDot: false)
                 }
 
-                // Precision Horizontal Segmented Distribution Bar
+                // Precision Horizontal Segmented Distribution Bar (mathematically bounded to track width)
                 GeometryReader { geo in
-                    let usableW = max(1, geo.size.width - CGFloat(segments.count - 1) * 3)
+                    let widths = SegmentedBarLayout.widths(
+                        values: segments.map(\.1),
+                        totalWidth: Double(geo.size.width),
+                        spacing: 3.0,
+                        minPositiveWidth: 6.0
+                    )
                     HStack(spacing: 3) {
-                        ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
-                            let frac = max(0.025, seg.1 / total)
-                            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                                .fill(seg.2)
-                                .frame(width: max(6, usableW * frac))
+                        ForEach(Array(segments.enumerated()), id: \.offset) { idx, seg in
+                            if widths[idx] > 0.5 {
+                                RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                                    .fill(seg.2)
+                                    .frame(width: CGFloat(widths[idx]))
+                            }
                         }
                     }
+                    .frame(width: geo.size.width, alignment: .leading)
+                    .clipped()
                 }
                 .frame(height: 10)
                 .padding(3)
@@ -228,6 +237,11 @@ public struct PowerFlowTabView: View {
 
     private var wattsChart: some View {
         let points = vm.liveSeries
+        let peakW = points.reduce(10.0) { acc, pt in
+            max(acc, pt.wallWatts, pt.systemWatts, abs(pt.batteryWatts))
+        }
+        let yMax = max(12.0, ceil((peakW * 1.15) / 5.0) * 5.0)
+
         return Chart {
             ForEach(points) { pt in
                 AreaMark(
@@ -272,6 +286,7 @@ public struct PowerFlowTabView: View {
                 .interpolationMethod(.catmullRom)
             }
         }
+        .chartYScale(domain: 0...yMax)
         .chartXAxis(.hidden)
         .chartYAxis {
             AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in

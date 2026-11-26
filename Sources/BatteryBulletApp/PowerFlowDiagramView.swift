@@ -260,12 +260,12 @@ public struct PowerFlowDiagramView: View {
                             .frame(height: 3.5)
                         Capsule()
                             .fill(accent)
-                            .frame(width: max(4, geo.size.width * min(1, max(0, progressBar))), height: 3.5)
+                            .frame(width: CGFloat(SegmentedBarLayout.clampedBarWidth(fraction: progressBar, totalWidth: Double(geo.size.width), minWidth: 4)), height: 3.5)
                         if let limitMarker {
                             Rectangle()
                                 .fill(BBColors.signalOrange)
                                 .frame(width: 1.5, height: 6)
-                                .offset(x: geo.size.width * min(1, max(0, limitMarker)) - 0.75)
+                                .offset(x: CGFloat(SegmentedBarLayout.clampedMarkerOffset(fraction: limitMarker, totalWidth: Double(geo.size.width), markerWidth: 1.5)))
                         }
                     }
                 }

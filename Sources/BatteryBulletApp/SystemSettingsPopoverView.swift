@@ -85,12 +85,12 @@ public struct SystemSettingsPopoverView: View {
                             .frame(height: 6)
                         Capsule()
                             .fill(batteryFillColor)
-                            .frame(width: max(6, geo.size.width * socFrac), height: 6)
+                            .frame(width: CGFloat(SegmentedBarLayout.clampedBarWidth(fraction: socFrac, totalWidth: Double(geo.size.width), minWidth: 6)), height: 6)
                         if vm.policy.chargeLimit < 100 {
                             Rectangle()
                                 .fill(Color.primary.opacity(0.45))
                                 .frame(width: 1.5, height: 10)
-                                .offset(x: max(0, geo.size.width * capFrac - 0.75))
+                                .offset(x: CGFloat(SegmentedBarLayout.clampedMarkerOffset(fraction: capFrac, totalWidth: Double(geo.size.width), markerWidth: 1.5)))
                         }
                     }
                 }

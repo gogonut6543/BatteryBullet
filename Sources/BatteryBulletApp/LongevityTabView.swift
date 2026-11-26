@@ -177,7 +177,7 @@ public struct LongevityTabView: View {
                     RoundedRectangle(cornerRadius: 3.5).fill(BBColors.recessedWell)
                     RoundedRectangle(cornerRadius: 3.5)
                         .fill(color)
-                        .frame(width: max(6, geo.size.width * min(1.0, max(0.02, fraction))))
+                        .frame(width: CGFloat(SegmentedBarLayout.clampedBarWidth(fraction: max(0.02, fraction), totalWidth: Double(geo.size.width), minWidth: 6)))
                 }
             }
             .frame(height: 8)
@@ -596,7 +596,7 @@ public struct LongevityTabView: View {
                         Capsule().fill(BBColors.recessedWell)
                         Capsule()
                             .fill(BBColors.signalOrange)
-                            .frame(width: max(8, geo.size.width * cycleFrac))
+                            .frame(width: CGFloat(SegmentedBarLayout.clampedBarWidth(fraction: cycleFrac, totalWidth: Double(geo.size.width), minWidth: 8)))
                     }
                 }
                 .frame(height: 6)

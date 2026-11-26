@@ -80,6 +80,36 @@ func runHardwareTests() -> BBTestSuiteResult {
     r.expect(abs(hybridRails.gpuWatts - 1.5) < 0.01, "Hybrid GPU should keep live IOReport value")
     r.expect(hybridRails.cpuWatts > 5.0 && hybridRails.otherWatts > 4.0, "Hybrid CPU and Other watts should be populated from PHPC/PSTR")
 
+    // 2a-bis. SegmentedBarLayout math: guarantees zero horizontal overflow on skewed/zero rails
+    do {
+        let skewed = [8.3, 0.9, 0.0, 0.9, 29.6] // exact screenshot repro case (ANE=0, OTHER=74%)
+        let w = SegmentedBarLayout.widths(values: skewed, totalWidth: 680.0, spacing: 3.0, minPositiveWidth: 6.0)
+        r.expect(w.count == 5, "Expected 5 widths, got \(w.count)")
+        r.expect(w[2] == 0.0, "Zero-watt ANE segment should have 0 width, got \(w[2])")
+        let visibleCount = w.filter { $0 > 0 }.count
+        let occupied = w.reduce(0, +) + Double(max(0, visibleCount - 1)) * 3.0
+        r.expect(abs(occupied - 680.0) < 0.01, "Skewed rail bar total occupied width \(occupied) must equal 680.0")
+        r.expect(w[4] > w[0] && w[0] > w[1], "Segment ordering must remain monotonic: \(w)")
+
+        let extreme = [0.01, 0.01, 0.01, 0.01, 99.96]
+        let wExt = SegmentedBarLayout.widths(values: extreme, totalWidth: 300.0, spacing: 3.0, minPositiveWidth: 6.0)
+        let occExt = wExt.reduce(0, +) + 4.0 * 3.0
+        r.expect(occExt <= 300.001, "Extreme skewed bar must never overflow 300.0, got \(occExt)")
+        r.expect(wExt.allSatisfy { $0 >= 6.0 - 0.001 }, "Every positive segment in extreme case should respect minPositiveWidth")
+
+        let tiny = SegmentedBarLayout.widths(values: [10, 10, 10, 10, 10], totalWidth: 16.0, spacing: 2.0, minPositiveWidth: 6.0)
+        let occTiny = tiny.reduce(0, +) + 4.0 * 2.0
+        r.expect(occTiny <= 16.001, "Narrow container bar must never overflow 16.0, got \(occTiny)")
+
+        let zeros = SegmentedBarLayout.widths(values: [0, -5, .nan, 0], totalWidth: 200.0, spacing: 3.0, minPositiveWidth: 6.0)
+        r.expect(zeros.allSatisfy { $0 == 0.0 }, "Zero/negative/NaN inputs should return all zero widths")
+
+        r.expect(SegmentedBarLayout.clampedBarWidth(fraction: 1.8, totalWidth: 100.0, minWidth: 8.0) == 100.0, "clampedBarWidth must cap >1.0 at totalWidth")
+        r.expect(SegmentedBarLayout.clampedBarWidth(fraction: 0.5, totalWidth: 4.0, minWidth: 8.0) == 4.0, "clampedBarWidth must cap minWidth at totalWidth")
+        r.expect(SegmentedBarLayout.clampedMarkerOffset(fraction: 1.0, totalWidth: 100.0, markerWidth: 2.0) == 98.0, "clampedMarkerOffset at 1.0 must stay inside track")
+        r.expect(SegmentedBarLayout.clampedMarkerOffset(fraction: 0.0, totalWidth: 100.0, markerWidth: 2.0) == 0.0, "clampedMarkerOffset at 0.0 must stay >= 0")
+    }
+
     // 2b. Connected Bluetooth/HID Devices JSON parser & deduplication
     let sampleBTJSON = """
     {

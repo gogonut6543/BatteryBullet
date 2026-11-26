@@ -606,39 +606,36 @@ public struct FloatingHUDView: View {
 
     private var expandedRailsSection: some View {
         let rails = vm.powerRails
-        let railSum = rails.cpuWatts + rails.gpuWatts + rails.aneWatts + rails.dramWatts + rails.otherWatts
-        let rawTotal = rails.totalWatts > 0.1 ? rails.totalWatts : railSum
-        let total = max(0.1, rawTotal)
+        let railValues: [(Double, Color)] = [
+            (max(0, rails.cpuWatts), BBColors.signalOrange),
+            (max(0, rails.gpuWatts), BBColors.voltageCyan),
+            (max(0, rails.aneWatts), BBColors.thermalAmber),
+            (max(0, rails.dramWatts), BBColors.bypassEmerald),
+            (max(0, rails.otherWatts), BBColors.textTertiary.opacity(0.45))
+        ]
 
         return VStack(spacing: 7) {
-            // Segmented Apple Silicon Rail Bar
+            // Segmented Apple Silicon Rail Bar (mathematically bounded to track width)
             GeometryReader { geo in
-                let w = max(1, geo.size.width)
-                let cpuW = w * CGFloat(max(0, rails.cpuWatts) / total)
-                let gpuW = w * CGFloat(max(0, rails.gpuWatts) / total)
-                let aneW = w * CGFloat(max(0, rails.aneWatts) / total)
-                let dramW = w * CGFloat(max(0, rails.dramWatts) / total)
-                let otherW = max(0, w - cpuW - gpuW - aneW - dramW)
+                let widths = SegmentedBarLayout.widths(
+                    values: railValues.map(\.0),
+                    totalWidth: Double(geo.size.width),
+                    spacing: 1.0,
+                    minPositiveWidth: 2.0
+                )
 
-                HStack(spacing: 1) {
-                    if cpuW > 0.5 {
-                        Rectangle().fill(BBColors.signalOrange).frame(width: cpuW)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(BBColors.recessedWell)
+                    HStack(spacing: 1) {
+                        ForEach(Array(railValues.enumerated()), id: \.offset) { idx, seg in
+                            if widths[idx] > 0.5 {
+                                Rectangle().fill(seg.1).frame(width: CGFloat(widths[idx]))
+                            }
+                        }
                     }
-                    if gpuW > 0.5 {
-                        Rectangle().fill(BBColors.voltageCyan).frame(width: gpuW)
-                    }
-                    if aneW > 0.5 {
-                        Rectangle().fill(BBColors.thermalAmber).frame(width: aneW)
-                    }
-                    if dramW > 0.5 {
-                        Rectangle().fill(BBColors.bypassEmerald).frame(width: dramW)
-                    }
-                    if otherW > 0.5 {
-                        Rectangle().fill(BBColors.textTertiary.opacity(0.45)).frame(width: otherW)
-                    }
+                    .frame(width: geo.size.width, alignment: .leading)
                 }
                 .clipShape(Capsule())
-                .background(Capsule().fill(BBColors.recessedWell))
             }
             .frame(height: 5)
 

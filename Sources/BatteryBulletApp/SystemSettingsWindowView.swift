@@ -308,12 +308,12 @@ private struct SystemBatteryPane: View {
                                 .frame(height: 8)
                             Capsule()
                                 .fill(levelColor)
-                                .frame(width: max(8, geo.size.width * socFrac), height: 8)
+                                .frame(width: CGFloat(SegmentedBarLayout.clampedBarWidth(fraction: socFrac, totalWidth: Double(geo.size.width), minWidth: 8)), height: 8)
                             if vm.policy.chargeLimit < 100 {
                                 Rectangle()
                                     .fill(Color.primary.opacity(0.45))
                                     .frame(width: 1.5, height: 12)
-                                    .offset(x: max(0, geo.size.width * capFrac - 0.75))
+                                    .offset(x: CGFloat(SegmentedBarLayout.clampedMarkerOffset(fraction: capFrac, totalWidth: Double(geo.size.width), markerWidth: 1.5)))
                             }
                         }
                     }
@@ -723,7 +723,6 @@ private struct SystemPowerUsagePane: View {
             // Section 2: Apple Silicon Power
             Section("Apple Silicon Power") {
                 let r = vm.powerRails
-                let total = max(0.1, r.totalWatts > 0.05 ? r.totalWatts : (r.cpuWatts + r.gpuWatts + r.aneWatts + r.dramWatts + r.otherWatts))
                 let segments: [(String, Double, Color)] = [
                     ("CPU", max(0, r.cpuWatts), .blue),
                     ("GPU", max(0, r.gpuWatts), .indigo),
@@ -733,14 +732,27 @@ private struct SystemPowerUsagePane: View {
                 ]
 
                 GeometryReader { geo in
-                    let usable = max(1, geo.size.width - CGFloat(segments.count - 1) * 2)
-                    HStack(spacing: 2) {
-                        ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .fill(seg.2)
-                                .frame(width: max(4, usable * max(0.02, seg.1 / total)))
+                    let widths = SegmentedBarLayout.widths(
+                        values: segments.map(\.1),
+                        totalWidth: Double(geo.size.width),
+                        spacing: 2.0,
+                        minPositiveWidth: 4.0
+                    )
+                    ZStack(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .fill(Color.primary.opacity(0.08))
+                        HStack(spacing: 2) {
+                            ForEach(Array(segments.enumerated()), id: \.offset) { idx, seg in
+                                if widths[idx] > 0.5 {
+                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                        .fill(seg.2)
+                                        .frame(width: CGFloat(widths[idx]))
+                                }
+                            }
                         }
                     }
+                    .frame(width: geo.size.width, alignment: .leading)
+                    .clipped()
                 }
                 .frame(height: 8)
                 .padding(.vertical, 4)
@@ -773,7 +785,7 @@ private struct SystemPowerUsagePane: View {
                             Text(app.name)
                                 .lineLimit(1)
                             Spacer(minLength: 8)
-                            ProgressView(value: min(1.0, app.estimatedWatts / maxW))
+                            ProgressView(value: min(1.0, max(0.0, app.estimatedWatts / maxW)))
                                 .progressViewStyle(.linear)
                                 .tint(.secondary)
                                 .frame(width: 90)

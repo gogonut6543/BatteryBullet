@@ -339,11 +339,11 @@ public struct ChargeHardwareTabView: View {
                             RoundedRectangle(cornerRadius: 4).fill(BBColors.recessedWell)
                             RoundedRectangle(cornerRadius: 4)
                                 .fill(vm.fanOverrideActive ? BBColors.voltageCyan : BBColors.bypassEmerald)
-                                .frame(width: geo.size.width * liveFrac)
+                                .frame(width: CGFloat(SegmentedBarLayout.clampedBarWidth(fraction: liveFrac, totalWidth: Double(geo.size.width), minWidth: 4)))
                             Rectangle()
                                 .fill(BBColors.signalOrange)
                                 .frame(width: 2, height: 12)
-                                .offset(x: geo.size.width * targetFrac - 1)
+                                .offset(x: CGFloat(SegmentedBarLayout.clampedMarkerOffset(fraction: targetFrac, totalWidth: Double(geo.size.width), markerWidth: 2)))
                         }
                     }
                     .frame(height: 10)

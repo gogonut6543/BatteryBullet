@@ -232,7 +232,7 @@ public struct AutomationTabView: View {
                                         endPoint: .trailing
                                     )
                                 )
-                                .frame(width: max(8, geo.size.width * max(0.05, pred.confidence)))
+                                .frame(width: CGFloat(SegmentedBarLayout.clampedBarWidth(fraction: max(0.05, pred.confidence), totalWidth: Double(geo.size.width), minWidth: 8)))
                         }
                     }
                     .frame(height: 5.5)
