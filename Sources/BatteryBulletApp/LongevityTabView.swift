@@ -196,9 +196,9 @@ public struct LongevityTabView: View {
 
     private var healthAndThermalTrendCard: some View {
         let dailies = vm.dailySummaries
-        let healthValues = dailies.map(\.healthPercent)
-        let minHealth = max(70.0, (healthValues.min() ?? 95.0) - 2.5)
-        let maxHealth = min(108.0, (healthValues.max() ?? 101.0) + 2.0)
+        let healthValues = dailies.map(\.healthPercent).filter(\.isFinite)
+        let minHealth = max(0.0, (healthValues.min() ?? 95.0) - 2.5)
+        let maxHealth = max(minHealth + 4.0, min(115.0, (healthValues.max() ?? 101.0) + 2.0))
 
         return InstrumentCard(padding: 15) {
             VStack(alignment: .leading, spacing: 11) {
@@ -319,8 +319,9 @@ public struct LongevityTabView: View {
     private var internalResistanceCard: some View {
         let samples = vm.resistanceSamples
         let latest = samples.last?.milliohms
-        let minVal = max(0.0, (samples.map(\.milliohms).min() ?? 30.0) - 8.0)
-        let maxVal = max(minVal + 20.0, (samples.map(\.milliohms).max() ?? 60.0) + 8.0)
+        let finiteOhms = samples.map(\.milliohms).filter(\.isFinite)
+        let minVal = max(0.0, (finiteOhms.min() ?? 30.0) - 8.0)
+        let maxVal = max(minVal + 20.0, (finiteOhms.max() ?? 60.0) + 8.0)
         let status: (String, Color) = {
             guard let r = latest else { return ("SAMPLING", BBColors.textSecondary) }
             if r <= 75 { return ("LOW IMPEDANCE", BBColors.bypassEmerald) }

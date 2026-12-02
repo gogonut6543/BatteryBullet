@@ -107,7 +107,7 @@ public enum SnapshotRenderer {
             SystemSettingsWindowView(vm: vm, isSnapshot: true)
                 .environment(\.colorScheme, .dark),
             fixedWidth: 780,
-            fixedHeight: 1055,
+            fixedHeight: 860,
             appearance: .darkAqua,
             isPopover: false,
             to: outputDir.appendingPathComponent("system-settings-health-dark.png")
@@ -209,7 +209,7 @@ public enum SnapshotRenderer {
             DashboardWindowView(vm: vm, staticPhase: 0.42)
                 .environment(\.colorScheme, .dark),
             fixedWidth: 1140,
-            fixedHeight: 1080,
+            fixedHeight: 1220,
             appearance: .darkAqua,
             to: outputDir.appendingPathComponent("dashboard-system-dark.png")
         )
@@ -317,7 +317,7 @@ public enum SnapshotRenderer {
         } else {
             hosting.frame = NSRect(x: 0, y: 0, width: fixedWidth, height: 1000)
             hosting.layoutSubtreeIfNeeded()
-            targetHeight = ceil(hosting.fittingSize.height)
+            targetHeight = max(1, ceil(hosting.fittingSize.height))
         }
 
         let bounds = NSRect(x: 0, y: 0, width: fixedWidth, height: targetHeight)

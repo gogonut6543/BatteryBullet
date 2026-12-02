@@ -246,7 +246,11 @@ public struct PowerFlowTabView: View {
     private var wattsChart: some View {
         let points = vm.liveSeries
         let peakW = points.reduce(10.0) { acc, pt in
-            max(acc, pt.wallWatts, pt.systemWatts, abs(pt.batteryWatts))
+            var best = acc
+            if pt.wallWatts.isFinite { best = max(best, pt.wallWatts) }
+            if pt.systemWatts.isFinite { best = max(best, pt.systemWatts) }
+            if pt.batteryWatts.isFinite { best = max(best, abs(pt.batteryWatts)) }
+            return best
         }
         let yMax = max(12.0, ceil((peakW * 1.15) / 5.0) * 5.0)
 
@@ -282,9 +286,11 @@ public struct PowerFlowTabView: View {
 
     private var thermalChart: some View {
         let points = vm.liveSeries
-        let heatCap = vm.policy.heatProtection.maxTempC
-        let minTemp = max(15.0, (points.map(\.tempC).min() ?? 24.0) - 3.0)
-        let maxTemp = max(heatCap + 2.0, (points.map(\.tempC).max() ?? 34.0) + 2.0)
+        let heatCap = vm.policy.heatProtection.maxTempC.isFinite ? vm.policy.heatProtection.maxTempC : 36.0
+        let finiteTemps = points.map(\.tempC).filter(\.isFinite)
+        let dataMinTemp = (finiteTemps.min() ?? 24.0) - 3.0
+        let minTemp = max(15.0, min(dataMinTemp, heatCap - 2.0))
+        let maxTemp = max(minTemp + 4.0, max(heatCap + 2.0, (finiteTemps.max() ?? 34.0) + 2.0))
 
         return BBLineChart(
             series: [
@@ -379,7 +385,7 @@ public struct PowerFlowTabView: View {
                                 }
 
                                 GeometryReader { geo in
-                                    let frac = min(1.0, max(0.04, app.estimatedWatts / maxW))
+                                    let frac = app.estimatedWatts.isFinite ? max(0.04, app.estimatedWatts / maxW) : 0.0
                                     ZStack(alignment: .leading) {
                                         Capsule().fill(BBColors.recessedWell)
                                         Capsule()
@@ -393,7 +399,7 @@ public struct PowerFlowTabView: View {
                                                     endPoint: .trailing
                                                 )
                                             )
-                                            .frame(width: geo.size.width * frac)
+                                            .frame(width: CGFloat(SegmentedBarLayout.clampedBarWidth(fraction: frac, totalWidth: Double(geo.size.width))))
                                     }
                                 }
                                 .frame(height: 5)
@@ -451,12 +457,12 @@ public struct PowerFlowTabView: View {
                     }
 
                     GeometryReader { geo in
-                        let frac = min(1.0, max(0.02, fanPercentOfMax / 100.0))
+                        let frac = fanPercentOfMax.isFinite ? max(0.02, fanPercentOfMax / 100.0) : 0.0
                         ZStack(alignment: .leading) {
                             RoundedRectangle(cornerRadius: 3).fill(BBColors.recessedWell)
                             RoundedRectangle(cornerRadius: 3)
                                 .fill(fanPercentOfMax > 65 ? BBColors.signalOrange : BBColors.voltageCyan)
-                                .frame(width: geo.size.width * frac)
+                                .frame(width: CGFloat(SegmentedBarLayout.clampedBarWidth(fraction: frac, totalWidth: Double(geo.size.width))))
                         }
                     }
                     .frame(height: 7)
@@ -477,7 +483,7 @@ public struct PowerFlowTabView: View {
     }
 
     private func sensorRow(code: String, tempC: Double) -> some View {
-        let frac = min(1.0, max(0.08, (tempC - 15.0) / 35.0))
+        let frac = tempC.isFinite ? max(0.08, (tempC - 15.0) / 35.0) : 0.0
         let color: Color = tempC >= 38 ? BBColors.alertCrimson : (tempC >= 34 ? BBColors.thermalAmber : BBColors.bypassEmerald)
 
         return HStack(spacing: 8) {
@@ -491,7 +497,7 @@ public struct PowerFlowTabView: View {
                     Capsule().fill(BBColors.recessedWell)
                     Capsule()
                         .fill(color)
-                        .frame(width: geo.size.width * frac)
+                        .frame(width: CGFloat(SegmentedBarLayout.clampedBarWidth(fraction: frac, totalWidth: Double(geo.size.width))))
                 }
             }
             .frame(height: 5.5)

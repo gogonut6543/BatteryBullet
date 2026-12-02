@@ -114,14 +114,6 @@ public struct SystemSettingsWindowView: View {
         .frame(minWidth: 740, minHeight: 560)
         .onAppear {
             selectedPane = SystemSettingsPane.from(vm.selectedTab)
-            if !isSnapshot {
-                vm.setDashboardVisible(true)
-            }
-        }
-        .onDisappear {
-            if !isSnapshot {
-                vm.setDashboardVisible(false)
-            }
         }
         .onChange(of: selectedPane) { _, pane in
             if vm.selectedTab != pane.dashboardTab {
@@ -545,6 +537,9 @@ private struct CoolChargeFanRows: View {
             .onAppear {
                 fanRPMDraft = Double(vm.fanControl.targetRPM)
             }
+            .onChange(of: vm.fanControl.targetRPM) { _, newRPM in
+                fanRPMDraft = Double(newRPM)
+            }
 
             if vm.fanControl.enabled {
                 // Shows the fan's current speed, so it follows telemetry on its own.
@@ -782,6 +777,13 @@ private struct PowerHistoryChart: View {
                 }
 
                 if chartMode == .power {
+                    let peakW = series.reduce(0.0) { acc, pt in
+                        var best = acc
+                        if pt.systemWatts.isFinite { best = max(best, pt.systemWatts) }
+                        if pt.wallWatts.isFinite { best = max(best, pt.wallWatts) }
+                        return best
+                    }
+                    let yMax = max(12.0, ceil((peakW * 1.15) / 5.0) * 5.0)
                     BBLineChart(
                         series: [
                             BBChartSeries(
@@ -798,12 +800,14 @@ private struct PowerHistoryChart: View {
                                 dash: [3, 3]
                             )
                         ],
+                        yDomain: 0...yMax,
                         yLabel: { String(format: "%.0f W", $0) }
                     )
                     .frame(height: 126)
                 } else {
-                    let minT = max(15.0, (series.map(\.tempC).min() ?? 24.0) - 2.0)
-                    let maxT = max(38.0, (series.map(\.tempC).max() ?? 34.0) + 2.0)
+                    let finiteTemps = series.map(\.tempC).filter(\.isFinite)
+                    let minT = max(15.0, (finiteTemps.min() ?? 24.0) - 2.0)
+                    let maxT = max(minT + 4.0, max(38.0, (finiteTemps.max() ?? 34.0) + 2.0))
                     BBLineChart(
                         series: [
                             BBChartSeries(
@@ -1488,8 +1492,9 @@ private struct HealthTrendSection: View {
         switch trendMode {
         case .capacity:
             let dailies = vm.dailySummaries
-            let minH = max(70.0, (dailies.map(\.healthPercent).min() ?? 95.0) - 2.0)
-            let maxH = min(106.0, (dailies.map(\.healthPercent).max() ?? 100.0) + 1.5)
+            let healthValues = dailies.map(\.healthPercent).filter(\.isFinite)
+            let minH = max(0.0, (healthValues.min() ?? 95.0) - 2.0)
+            let maxH = max(minH + 4.0, min(115.0, (healthValues.max() ?? 100.0) + 1.5))
             BBLineChart(
                 series: [
                     BBChartSeries(
@@ -1520,8 +1525,9 @@ private struct HealthTrendSection: View {
 
         case .resistance:
             if vm.resistanceSamples.count >= 2 {
-                let minR = max(0, (vm.resistanceSamples.map(\.milliohms).min() ?? 30) - 6)
-                let maxR = max(minR + 15, (vm.resistanceSamples.map(\.milliohms).max() ?? 60) + 6)
+                let finiteOhms = vm.resistanceSamples.map(\.milliohms).filter(\.isFinite)
+                let minR = max(0, (finiteOhms.min() ?? 30) - 6)
+                let maxR = max(minR + 15, (finiteOhms.max() ?? 60) + 6)
                 BBLineChart(
                     series: [
                         BBChartSeries(
@@ -1754,7 +1760,7 @@ private struct PrivilegedHelperSection: View {
     @State private var showSMCKeys: Bool = false
 
     var body: some View {
-        PaneScope {
+        PaneScope(updates: .whileOnScreen) {
             let caps = vm.daemonStatus.smcCapabilities.detectedSMCKeys.isEmpty
                 ? vm.snapshot.smcCapabilities
                 : vm.daemonStatus.smcCapabilities
