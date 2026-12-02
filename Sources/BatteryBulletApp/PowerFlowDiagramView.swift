@@ -541,6 +541,16 @@ public struct PowerFlowDiagramView: View {
             applyColors()
         }
 
+        override func viewDidHide() {
+            super.viewDidHide()
+            syncAnimationState(forceRestart: false)
+        }
+
+        override func viewDidUnhide() {
+            super.viewDidUnhide()
+            syncAnimationState(forceRestart: false)
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             removeWindowObservers()
@@ -640,7 +650,7 @@ public struct PowerFlowDiagramView: View {
         }
 
         private var shouldAnimateNow: Bool {
-            guard currentDirection != .idle, let win = window else { return false }
+            guard currentDirection != .idle, !isHiddenOrHasHiddenAncestor, let win = window else { return false }
             guard win.isVisible, !win.isMiniaturized, win.occlusionState.contains(.visible) else { return false }
             // Popover/floating panels can be visible while app is non-activating; animate if window is visible & either active or non-activating panel
             if win is NSPanel {

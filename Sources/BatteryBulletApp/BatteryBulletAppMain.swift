@@ -58,7 +58,7 @@ struct AppLaunchOptions {
                     i += 1
                 }
             case "--render-snapshots":
-                if i + 1 < args.count {
+                if i + 1 < args.count, !args[i + 1].isEmpty {
                     opts.renderSnapshotsDir = args[i + 1]
                     i += 1
                 }
@@ -70,10 +70,19 @@ struct AppLaunchOptions {
                           let theme = parseTheme(String(arg.dropFirst(8))) {
                     opts.initialTheme = theme
                 } else if arg.hasPrefix("--render-snapshots=") {
-                    opts.renderSnapshotsDir = String(arg.dropFirst(19))
+                    let dir = String(arg.dropFirst(19))
+                    if !dir.isEmpty {
+                        opts.renderSnapshotsDir = dir
+                    }
                 } else if arg.hasPrefix("--close-dashboard-after="),
                           let secs = Double(String(arg.dropFirst(24))), secs > 0 {
                     opts.closeDashboardAfterSeconds = secs
+                } else if arg.hasPrefix("--dashboard-cycles="),
+                          let count = Int(String(arg.dropFirst(19))), count > 0 {
+                    opts.dashboardCycles = min(count, 200)
+                } else if arg.hasPrefix("--pane-tour="),
+                          let rounds = Int(String(arg.dropFirst(12))), rounds > 0 {
+                    opts.paneTourRounds = min(rounds, 50)
                 }
             }
             i += 1
@@ -120,7 +129,7 @@ enum BatteryBulletEntry {
 // MARK: - AppKit Delegate (Owns the Dashboard NSWindow Directly for 100% Real Deallocation on Close)
 
 @MainActor
-final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, ObservableObject {
+final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     weak var viewModel: BatteryBulletViewModel?
 
     /// Managed directly in AppKit instead of a SwiftUI `Window` scene.
@@ -135,6 +144,7 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var didOpenLaunchDashboard: Bool = false
     private var remainingDashboardCycles: Int = max(0, AppLaunchOptions.current.dashboardCycles - 1)
     private var isClosingDashboard: Bool = false
+    private var closeGeneration: Int = 0
 
     func bindStartup(viewModel: BatteryBulletViewModel) {
         self.viewModel = viewModel
@@ -190,12 +200,24 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         // draws nor refreshes a covered window. Keep it above other windows while it is timed.
         dashboardWindow?.level = .floating
         dashboardWindow?.orderFrontRegardless()
-        let order: [DashboardTab] = [.charge, .power, .profiles, .longevity, .system]
+        let baseOrder: [DashboardTab] = [.charge, .power, .profiles, .longevity, .system]
+        let order: [DashboardTab]
+        if let current = viewModel?.selectedTab, let idx = baseOrder.firstIndex(of: current) {
+            let next = (idx + 1) % baseOrder.count
+            order = Array(baseOrder[next...] + baseOrder[..<next])
+        } else {
+            order = baseOrder
+        }
         paneTourStep(order: order, index: 0, remaining: rounds * order.count, delay: 3.0)
     }
 
     private func paneTourStep(order: [DashboardTab], index: Int, remaining: Int, delay: TimeInterval) {
-        guard remaining > 0 else { return }
+        guard remaining > 0 else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.dashboardWindow?.level = .normal
+            }
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.dashboardWindow != nil else { return }
             let tab = order[index % order.count]
@@ -209,6 +231,7 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     func openAndFocusDashboard() {
         guard let vm = viewModel else { return }
         isClosingDashboard = false
+        closeGeneration += 1
         NSApp.setActivationPolicy(.regular)
 
         if let existing = dashboardWindow {
@@ -273,11 +296,11 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         var observer: CFRunLoopObserver?
         observer = CFRunLoopObserverCreateWithHandler(
             kCFAllocatorDefault, CFRunLoopActivity.beforeWaiting.rawValue, false, CFIndex.max
-        ) { _, _ in
+        ) { [weak self] _, _ in
             let elapsed = (CACurrentMediaTime() - started) * 1000
             // macOS does not draw a window that other windows cover, so say when that happened:
             // such a time leaves out the drawing and is not comparable with a visible one.
-            let isOnScreen = self.dashboardWindow?.occlusionState.contains(.visible) ?? false
+            let isOnScreen = self?.dashboardWindow?.occlusionState.contains(.visible) ?? false
             let note = isOnScreen ? "" : " (window covered, drawing not included)"
             fputs(String(format: "pane-tour: %@ drawn in %.0f ms%@\n", label, elapsed, note), stderr)
             observer = nil
@@ -289,8 +312,10 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
     func closeDashboardWindow() {
         guard let win = dashboardWindow else { return }
+        win.level = .normal
         isClosingDashboard = true
         win.close()
+        isClosingDashboard = false
     }
 
     func applyWindowChrome(for theme: AppTheme, resizeIfNeeded: Bool = true) {
@@ -310,7 +335,7 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private func minSize(for theme: AppTheme) -> NSSize {
         switch theme {
         case .systemSettings:
-            return NSSize(width: 680, height: 500)
+            return NSSize(width: 740, height: 560)
         case .studioInstrument:
             return NSSize(width: 960, height: 640)
         }
@@ -328,6 +353,9 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 resizeWindow(window, to: defaultSize(for: .systemSettings))
             }
         case .studioInstrument:
+            window.toolbar = nil
+            window.toolbarStyle = .automatic
+            window.title = "BatteryBullet"
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.isMovableByWindowBackground = true
@@ -355,6 +383,8 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow, closing === dashboardWindow else { return }
         isClosingDashboard = true
+        closeGeneration += 1
+        let generation = closeGeneration
         lastDashboardOrigin = closing.frame.origin
 
         // 1. Detach delegate and destroy NSHostingController + SwiftUI view graph + Metal layers immediately
@@ -366,22 +396,20 @@ final class BatteryBulletAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
         // 2. Slow polling & drop dashboard-only VM buffers
         viewModel?.setDashboardVisible(false)
+        isClosingDashboard = false
 
         // 3. Return to menu-bar-only activation policy & return freed heap pages to macOS
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            guard let self else { return }
-            self.isClosingDashboard = false
-            if self.dashboardWindow == nil {
-                NSApp.setActivationPolicy(.accessory)
-                autoreleasepool {
-                    URLCache.shared.removeAllCachedResponses()
-                    malloc_zone_pressure_relief(nil, 0)
-                }
+            guard let self, self.closeGeneration == generation, self.dashboardWindow == nil else { return }
+            NSApp.setActivationPolicy(.accessory)
+            autoreleasepool {
+                URLCache.shared.removeAllCachedResponses()
+                malloc_zone_pressure_relief(nil, 0)
             }
         }
         // Second purge pass after AppKit/CoreAnimation finishes asynchronous deferred frees
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            guard let self, self.dashboardWindow == nil else { return }
+            guard let self, self.closeGeneration == generation, self.dashboardWindow == nil else { return }
             autoreleasepool {
                 _ = malloc_zone_pressure_relief(nil, 0)
             }
@@ -451,9 +479,7 @@ struct BatteryBulletSwiftUIApp: App {
     }
 
     var body: some Scene {
-        let _ = DispatchQueue.main.async { [appDelegate, vm] in
-            appDelegate.bindStartup(viewModel: vm)
-        }
+        let _ = bindStartupIfNeeded()
 
         // Dynamic Native Menu Bar Extra (.window style). No persistent SwiftUI Window scene!
         MenuBarExtra {
@@ -466,10 +492,20 @@ struct BatteryBulletSwiftUIApp: App {
                 controlState: vm.effectiveControlState
             )
             .onAppear {
-                appDelegate.bindStartup(viewModel: vm)
+                if appDelegate.viewModel !== vm {
+                    appDelegate.bindStartup(viewModel: vm)
+                }
             }
         }
         .menuBarExtraStyle(.window)
+    }
+
+    @MainActor
+    private func bindStartupIfNeeded() {
+        guard appDelegate.viewModel !== vm else { return }
+        DispatchQueue.main.async { [appDelegate, vm] in
+            appDelegate.bindStartup(viewModel: vm)
+        }
     }
 }
 

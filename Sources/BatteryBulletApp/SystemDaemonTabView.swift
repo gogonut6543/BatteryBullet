@@ -168,7 +168,10 @@ public struct SystemDaemonTabView: View {
     // MARK: - 2A. Launch at Login & Floating Telemetry HUD (⌘⇧B)
 
     private var launchAndHUDCard: some View {
-        InstrumentCard(padding: 15) {
+        // Read here so the switches follow changes made elsewhere (e.g. System Settings theme).
+        let launchAtLogin = vm.launchAtLoginEnabled
+        let hudHotkey = vm.hudHotkeyEnabled
+        return InstrumentCard(padding: 15) {
             VStack(alignment: .leading, spacing: 12) {
                 CardHeaderRow(
                     title: "STARTUP & FLOATING HUD",
@@ -189,7 +192,7 @@ public struct SystemDaemonTabView: View {
                     }
                     Spacer()
                     Toggle("", isOn: Binding(
-                        get: { vm.launchAtLoginEnabled },
+                        get: { launchAtLogin },
                         set: { vm.setLaunchAtLogin($0) }
                     ))
                     .labelsHidden()
@@ -214,7 +217,7 @@ public struct SystemDaemonTabView: View {
                         }
                         Spacer()
                         Toggle("", isOn: Binding(
-                            get: { vm.hudHotkeyEnabled },
+                            get: { hudHotkey },
                             set: { vm.setHUDHotkeyEnabled($0) }
                         ))
                         .labelsHidden()

@@ -98,6 +98,8 @@ public struct AutomationTabView: View {
 
     private var activeMatchBanner: some View {
         let match = vm.activeAutomationMatch
+        // Read here so the toggle follows external changes and stays within this PaneScope.
+        let autoSwitch = vm.autoSwitchProfiles
         return InstrumentCard(
             padding: 14,
             showDotGrid: true,
@@ -148,7 +150,7 @@ public struct AutomationTabView: View {
                             }
 
                             Toggle("Auto-Switch", isOn: Binding(
-                                get: { vm.autoSwitchProfiles },
+                                get: { autoSwitch },
                                 set: { vm.setAutoSwitchEnabled($0) }
                             ))
                             .font(.system(size: 11, weight: .semibold))
@@ -508,7 +510,9 @@ public struct AutomationTabView: View {
     // MARK: - 4. Sleep & Clamshell Policy Card
 
     private var sleepPolicyCard: some View {
-        InstrumentCard(padding: 15) {
+        // Read here so the switches follow changes made elsewhere (e.g. CLI or Restore Defaults).
+        let sleepPolicy = vm.policy.sleepPolicy
+        return InstrumentCard(padding: 15) {
             VStack(alignment: .leading, spacing: 12) {
                 CardHeaderRow(
                     title: "SLEEP & CLAMSHELL HARDWARE POLICY",
@@ -522,7 +526,7 @@ public struct AutomationTabView: View {
                         title: "Stop Charging When Sleeping",
                         detail: "Maintain SMC inhibit while Mac sleeps so pack never creeps to 100% overnight",
                         binding: Binding(
-                            get: { vm.policy.sleepPolicy.stopChargingWhenSleeping },
+                            get: { sleepPolicy.stopChargingWhenSleeping },
                             set: { v in vm.updateSleepPolicy { $0.stopChargingWhenSleeping = v } }
                         )
                     )
@@ -531,7 +535,7 @@ public struct AutomationTabView: View {
                         title: "Prevent Sleep During Discharge",
                         detail: "Hold IOPMAssertion while Active Discharge or Calibration is draining pack",
                         binding: Binding(
-                            get: { vm.policy.sleepPolicy.disableSleepDuringDischarge },
+                            get: { sleepPolicy.disableSleepDuringDischarge },
                             set: { v in vm.updateSleepPolicy { $0.disableSleepDuringDischarge = v } }
                         )
                     )
@@ -540,7 +544,7 @@ public struct AutomationTabView: View {
                         title: "Allow Discharge in Clamshell",
                         detail: "Permit active discharge with lid closed on external display (safety floor 15%)",
                         binding: Binding(
-                            get: { vm.policy.sleepPolicy.allowDischargeInClamshell },
+                            get: { sleepPolicy.allowDischargeInClamshell },
                             set: { v in vm.updateSleepPolicy { $0.allowDischargeInClamshell = v } }
                         )
                     )
@@ -549,7 +553,7 @@ public struct AutomationTabView: View {
                         title: "Restore Stock Charging on Uninstall",
                         detail: "Automatically reset all SMC inhibit & LED keys back to Apple defaults on removal",
                         binding: Binding(
-                            get: { vm.policy.sleepPolicy.restoreChargingOnUninstall },
+                            get: { sleepPolicy.restoreChargingOnUninstall },
                             set: { v in vm.updateSleepPolicy { $0.restoreChargingOnUninstall = v } }
                         )
                     )

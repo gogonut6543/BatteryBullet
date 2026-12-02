@@ -60,6 +60,12 @@ public struct ChargeHardwareTabView: View {
             dischargeTarget = Double(vm.policy.dischargeTargetPercent ?? 60)
             syncChargerDraft()
         }
+        .onChange(of: vm.policy.dischargeTargetPercent) { _, newValue in
+            let next = Double(newValue ?? 60)
+            if Int(dischargeTarget) != Int(next) {
+                dischargeTarget = next
+            }
+        }
         .onChange(of: vm.currentCharger?.signature) { _, _ in
             syncChargerDraft()
         }
@@ -75,7 +81,8 @@ public struct ChargeHardwareTabView: View {
     // MARK: - 1. Precision Charge Limit & Sailing Band Card
 
     private var chargeLimitAndSailingCard: some View {
-        InstrumentCard(padding: 15, showDotGrid: true) {
+        let chargeLimit = vm.policy.chargeLimit
+        return InstrumentCard(padding: 15, showDotGrid: true) {
             VStack(alignment: .leading, spacing: 14) {
                 CardHeaderRow(
                     title: "CHARGE LIMIT & SAILING HYSTERESIS",
@@ -89,9 +96,9 @@ public struct ChargeHardwareTabView: View {
                                 vm.setChargeLimit(preset, isManualUserAction: true)
                             }
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(vm.policy.chargeLimit == preset ? BBColors.signalOrange : BBColors.textSecondary)
+                            .foregroundStyle(chargeLimit == preset ? BBColors.signalOrange : BBColors.textSecondary)
                             .buttonStyle(TactileInstrumentButtonStyle(
-                                isActive: vm.policy.chargeLimit == preset,
+                                isActive: chargeLimit == preset,
                                 accent: BBColors.signalOrange,
                                 compact: true
                             ))
@@ -102,20 +109,20 @@ public struct ChargeHardwareTabView: View {
                 HStack(spacing: 18) {
                     BatteryGaugeRingView(
                         stateOfCharge: vm.snapshot.stateOfCharge,
-                        chargeLimit: vm.policy.chargeLimit,
+                        chargeLimit: chargeLimit,
                         sailingFloor: vm.policy.sailingFloorPercent,
                         sailingEnabled: vm.policy.sailing.enabled,
                         accentColor: vm.statusBadgeColor,
                         size: 100,
                         lineWidth: 9,
-                        subtitle: "CAP \(vm.policy.chargeLimit)%"
+                        subtitle: "CAP \(chargeLimit)%"
                     )
 
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .firstTextBaseline) {
                             MetricReadout(
                                 label: "ACTIVE LIMIT",
-                                value: "\(vm.policy.chargeLimit)",
+                                value: "\(chargeLimit)",
                                 unit: "%",
                                 accent: BBColors.signalOrange,
                                 valueSize: 22
@@ -133,7 +140,7 @@ public struct ChargeHardwareTabView: View {
 
                         TactileDetentSlider(
                             value: Binding(
-                                get: { vm.policy.chargeLimit },
+                                get: { chargeLimit },
                                 set: { vm.policy.chargeLimit = $0 }
                             ),
                             currentSoc: vm.snapshot.stateOfCharge,
@@ -302,10 +309,11 @@ public struct ChargeHardwareTabView: View {
         let maxRPM = max(minRPM + 500, vm.snapshot.fan.rpmMax)
         let clampedTarget = min(maxRPM, max(minRPM, Double(vm.fanControl.targetRPM)))
         let liveRPM = vm.snapshot.fan.rpmActual
+        let fanOverrideActive = vm.fanOverrideActive
 
         return InstrumentCard(
             padding: 15,
-            accentBorder: vm.fanOverrideActive ? BBColors.voltageCyan : nil
+            accentBorder: fanOverrideActive ? BBColors.voltageCyan : nil
         ) {
             VStack(alignment: .leading, spacing: 11) {
                 CardHeaderRow(
@@ -315,7 +323,7 @@ public struct ChargeHardwareTabView: View {
                     iconColor: BBColors.voltageCyan
                 ) {
                     HStack(spacing: 8) {
-                        if vm.fanOverrideActive {
+                        if fanOverrideActive {
                             InstrumentPill("COOLING ACTIVE", color: BBColors.voltageCyan)
                         } else {
                             InstrumentPill(String(format: "%.0f RPM", vm.snapshot.fan.rpmActual), color: BBColors.textSecondary, showDot: false)
@@ -342,7 +350,7 @@ public struct ChargeHardwareTabView: View {
                         ZStack(alignment: .leading) {
                             RoundedRectangle(cornerRadius: 4).fill(BBColors.recessedWell)
                             RoundedRectangle(cornerRadius: 4)
-                                .fill(vm.fanOverrideActive ? BBColors.voltageCyan : BBColors.bypassEmerald)
+                                .fill(fanOverrideActive ? BBColors.voltageCyan : BBColors.bypassEmerald)
                                 .frame(width: CGFloat(SegmentedBarLayout.clampedBarWidth(fraction: liveFrac, totalWidth: Double(geo.size.width), minWidth: 4)))
                             Rectangle()
                                 .fill(BBColors.signalOrange)

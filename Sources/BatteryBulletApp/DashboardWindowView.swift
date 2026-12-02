@@ -33,17 +33,7 @@ public struct DashboardWindowView: View {
 
             StudioToastOverlay(vm: vm)
         }
-        .frame(minWidth: 940, minHeight: 640)
-        .onAppear {
-            if staticPhase == nil {
-                vm.setDashboardVisible(true)
-            }
-        }
-        .onDisappear {
-            if staticPhase == nil {
-                vm.setDashboardVisible(false)
-            }
-        }
+        .frame(minWidth: 960, minHeight: 640)
     }
 }
 

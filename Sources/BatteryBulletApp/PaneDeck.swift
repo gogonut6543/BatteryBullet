@@ -70,6 +70,9 @@ final class PaneDeckView<Pane: Hashable>: NSView {
         guard pane != shown else { return }
         let incoming = slot(for: pane)
         if let shown, let outgoing = slots[shown] {
+            if let responder = window?.firstResponder as? NSView, responder.isDescendant(of: outgoing.host) {
+                window?.makeFirstResponder(nil)
+            }
             outgoing.park()
             outgoing.visibility.setOnScreen(false)
         }
@@ -77,8 +80,8 @@ final class PaneDeckView<Pane: Hashable>: NSView {
         let redrawn = incoming.redrawReleasedContents()
         incoming.host.alphaValue = 1
         incoming.host.isHidden = false
-        layOutPanes()
         incoming.visibility.setOnScreen(true)
+        layOutPanes()
         shown = pane
         confirmRedraw(of: redrawn, in: pane, slot: incoming)
         scheduleWarmUp(after: warmUpDelay)
@@ -96,7 +99,15 @@ final class PaneDeckView<Pane: Hashable>: NSView {
         // Layers draw when the run-loop turn ends, so look after that, not straight away.
         DispatchQueue.main.asyncAfter(deadline: .now() + redrawCheckDelay) { [weak self] in
             // A pane hidden again in the meantime has released its contents once more.
-            guard let self, self.shown == pane, self.slots[pane] === slot, slot.parkCount == parkCount else { return }
+            // macOS does not redraw layers of an occluded or minimized window, so skip checking.
+            guard let self,
+                  let window = self.window,
+                  window.isVisible,
+                  !window.isMiniaturized,
+                  window.occlusionState.contains(.visible),
+                  self.shown == pane,
+                  self.slots[pane] === slot,
+                  slot.parkCount == parkCount else { return }
             let blank = layers.filter { DrawnLayerContents.isMissing(from: $0, in: slot.host.layer) }
             guard !blank.isEmpty else { return }
             DrawnLayerContents.keep(blank)
@@ -238,6 +249,9 @@ final class PaneDeckView<Pane: Hashable>: NSView {
             released.removeAll()
             for layer in layers {
                 layer.setNeedsDisplay()
+                if let view = layer.delegate as? NSView {
+                    view.needsDisplay = true
+                }
             }
             return layers
         }
@@ -284,10 +298,12 @@ final class PaneDeckView<Pane: Hashable>: NSView {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + warmUpDrawTime) { [weak self] in
             guard let self else { return }
-            if self.shown != pane {
-                slot.park()
+            if self.slots[pane] === slot {
+                if self.shown != pane && !slot.host.isHidden {
+                    slot.park()
+                }
+                slot.host.alphaValue = 1
             }
-            slot.host.alphaValue = 1
             self.scheduleWarmUp(after: self.warmUpGap)
         }
     }
@@ -312,14 +328,26 @@ private enum DrawnLayerContents {
         return true
     }
 
-    /// Whether a layer that was asked to draw again is in the pane, has an area, and is still empty.
+    /// Whether a layer that was asked to draw again is visible inside the pane, has an area,
+    /// and is still empty.
     static func isMissing(from layer: CALayer, in root: CALayer?) -> Bool {
-        guard layer.contents == nil, !layer.bounds.isEmpty else { return false }
+        guard let root, layer.contents == nil, !layer.bounds.isEmpty else { return false }
+        var visibleRect = layer.bounds
         var current: CALayer? = layer
         while let ancestor = current {
-            if ancestor.isHidden { return false }
-            if ancestor === root { return true }
-            current = ancestor.superlayer
+            if ancestor.isHidden || ancestor.opacity <= 0.001 { return false }
+            if ancestor.masksToBounds {
+                let clipped = visibleRect.intersection(ancestor.bounds)
+                if clipped.isNull || clipped.isEmpty { return false }
+                visibleRect = clipped
+            }
+            if ancestor === root {
+                let inRoot = visibleRect.intersection(root.bounds)
+                return !inRoot.isNull && !inRoot.isEmpty
+            }
+            guard let parent = ancestor.superlayer else { return false }
+            visibleRect = parent.convert(visibleRect, from: ancestor)
+            current = parent
         }
         return false
     }
