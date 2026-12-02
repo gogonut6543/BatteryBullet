@@ -24,6 +24,7 @@ fi
 find_bb() {
     for candidate in \
         "$(command -v bb 2>/dev/null || true)" \
+        "/opt/homebrew/bin/bb" \
         "/usr/local/bin/bb" \
         "$HOME/.local/bin/bb" \
         "/Applications/BatteryBullet.app/Contents/MacOS/bb"; do

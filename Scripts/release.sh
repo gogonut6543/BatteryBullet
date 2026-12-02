@@ -83,6 +83,9 @@ done
 
 PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO_PLIST")"
 VERSION="${VERSION_OVERRIDE:-$PLIST_VERSION}"
+if [[ -n "$VERSION_OVERRIDE" && "$VERSION_OVERRIDE" != "$PLIST_VERSION" ]]; then
+    echo "warning: --version ($VERSION_OVERRIDE) differs from CFBundleShortVersionString ($PLIST_VERSION) in Resources/Info.plist; the bundled app will still report v${PLIST_VERSION}." >&2
+fi
 APP_BUNDLE="$DIST_DIR/BatteryBullet.app"
 
 if [[ "$SKIP_BUILD" == false ]]; then
@@ -151,9 +154,11 @@ Native macOS battery longevity, hardware charge control, and live power-telemetr
 
 ## Highlights in v${VERSION}
 
-- **macOS 27 / Apple M5 Native Charge Limiting**: Drives macOS's built-in firmware charge limiter natively (persists across sleep, restarts, and app quit) alongside adaptive AppleSMC control across M1–M5.
+- **Dual Live-Switchable Themes**: Native macOS **System Settings** (default) with authentic Control Center popover and grouped \`NavigationSplitView\`, plus the high-density **Studio Instrument** hardware telemetry console — switchable live anytime without restarting.
+- **Ultra-Light Native Engine**: Pure SwiftUI path-drawn \`LightweightCharts\` (zero Swift Charts GPU overhead, ~50 MB lower peak dashboard RAM), \`PaneDeck\` + \`@Observable\` instant pane switching with hidden-pane backing reclamation, and full AppKit \`NSWindow\` teardown on close (0.0% idle CPU).
+- **macOS 27 / Apple M5 Native Charge Limiting**: Drives macOS's built-in firmware charge limiter natively (persists across sleep, restarts, and app quit) with non-blocking confirmation and an adaptive \`2s active / 8s steady\` daemon loop alongside adaptive AppleSMC control across M1–M5.
 - **Live Apple Silicon Power Rail Breakdown**: Unprivileged real-time \`CPU / GPU / ANE / DRAM / Other\` wattage telemetry via \`IOReport\` Energy Model (also available via \`bb rails\`).
-- **Overnight Vampire-Drain Detective (Sleep Forensics)**: Tracks 24–48h sleep sessions, \`% lost asleep\`, DarkWake counts, top wake culprits, and active sleep-blocking power assertions (\`bb sleep\`).
+- **Overnight Vampire-Drain Detective (Sleep Forensics)**: Tracks 24–48h sleep sessions, \`% lost asleep\`, DarkWake counts, top wake culprits, and active sleep-blocking power assertions with per-wake log caching (\`bb sleep\`).
 - **Cool-Charge Acoustic Fan Curve**: Safe AppleSMC fan assist (\`F0md\`/\`F0Tg\`) during warm or high-wattage charging, with guaranteed automatic fan restore on sleep, exit, or uninstall (\`bb fan\`).
 - **Adaptive Routine Trainer & Pack Internal Resistance (\`mΩ\`)**: Learns weekly unplug patterns for Just-in-Time pre-charge recommendations and tracks live pack DC resistance from \`ΔV/ΔI\` load steps (\`bb routine\`).
 - **USB-C Charger & Cable Fingerprinting**: Remembers named power bricks, warns on throttled cables, measures adapter efficiency loss, and binds chargers directly to Smart Profiles (\`bb chargers\`).
@@ -168,22 +173,29 @@ Native macOS battery longevity, hardware charge control, and live power-telemetr
 1. Download \`${DMG_NAME}\` below and open it.
 2. Drag **BatteryBullet.app** into **Applications**.
 3. Open **BatteryBullet** from Applications (if macOS warns about an ad-hoc build on first launch, right-click -> **Open**, or run \`xattr -dr com.apple.quarantine /Applications/BatteryBullet.app\`).
-4. Optional CLI symlink:
+4. Optional CLI symlink (Apple Silicon Homebrew \`PATH\` or \`/usr/local/bin\`):
    \`\`\`bash
-   ln -sf /Applications/BatteryBullet.app/Contents/MacOS/bb /usr/local/bin/bb
+   # Apple Silicon (Homebrew PATH):
+   ln -sf /Applications/BatteryBullet.app/Contents/MacOS/bb /opt/homebrew/bin/bb
+   # Or standard /usr/local/bin:
+   sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/BatteryBullet.app/Contents/MacOS/bb /usr/local/bin/bb
    \`\`\`
-5. For hardware charge control, Cool-Charge fan curves, and MagSafe LED sync, click **Dashboard -> System & Daemon -> Install Daemon**.
+5. For sub-80% / exact charge limits, Active Discharge, Cool-Charge fan curves, and MagSafe LED sync, open **BatteryBullet Settings… -> General -> Install Privileged Helper…** *(or **Dashboard -> System & Daemon -> Install Privileged Daemon** in Studio Instrument theme)*.
 
 ### Option 2 — ZIP Archive
 \`\`\`bash
 ditto -xk ${ZIP_NAME} /Applications/
-ln -sf /Applications/BatteryBullet.app/Contents/MacOS/bb /usr/local/bin/bb
+ln -sf /Applications/BatteryBullet.app/Contents/MacOS/bb /opt/homebrew/bin/bb 2>/dev/null \\
+  || (sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/BatteryBullet.app/Contents/MacOS/bb /usr/local/bin/bb)
 \`\`\`
 
-### Option 3 — Homebrew Cask Template
+### Option 3 — Build from Source
 \`\`\`bash
-brew install --cask Resources/Homebrew/batterybullet.rb
+git clone https://github.com/gogonut6543/BatteryBullet.git
+cd BatteryBullet
+Scripts/bundle.sh --release && Scripts/install-app.sh
 \`\`\`
+*(A ready-to-publish Homebrew Tap Cask template is also included at \`Resources/Homebrew/batterybullet.rb\`.)*
 
 ## Checksums (SHA-256)
 

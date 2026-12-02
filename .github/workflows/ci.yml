@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Verify (macOS arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          sw_vers
+          swift --version
+
+      - name: Lint shell scripts and plists
+        run: |
+          bash -n Scripts/*.sh Resources/Shortcuts/*.sh
+          plutil -lint Resources/Info.plist Resources/com.batterybullet.daemon.plist
+
+      - name: Build all Swift targets
+        run: swift build
+
+      - name: Run CLI smoke check
+        run: |
+          swift run bb --version
+          swift run bb --help > /dev/null
+
+      - name: Run self-test suite
+        run: |
+          if ioreg -rc AppleSmartBattery | grep -q '"BatteryInstalled" = Yes'; then
+            swift run bb-test --all
+          else
+            echo "No physical AppleSmartBattery detected (virtualized CI runner) — running hardware-independent suites"
+            swift run bb-test --daemon --native --intelligence
+          fi

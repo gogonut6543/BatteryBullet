@@ -13,8 +13,8 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 
 BUILD_CONFIG="release"
 SCRATCH_PATH="${SWIFTPM_SCRATCH_PATH:-$REPO_ROOT/.build}"
@@ -104,11 +104,24 @@ plutil -lint "$DAEMON_PLIST_SRC"
 
 echo "==> [2/6] Building Swift targets ($BUILD_CONFIG, scratch: $SCRATCH_PATH)..."
 cd "$REPO_ROOT"
-swift build -c "$BUILD_CONFIG" --scratch-path "$SCRATCH_PATH" --product BatteryBulletApp
-swift build -c "$BUILD_CONFIG" --scratch-path "$SCRATCH_PATH" --product batterybulletd
-swift build -c "$BUILD_CONFIG" --scratch-path "$SCRATCH_PATH" --product bb
+SWIFT_BUILD_FLAGS=(-c "$BUILD_CONFIG" --scratch-path "$SCRATCH_PATH")
+if [[ "$BUILD_CONFIG" == "release" ]]; then
+    # Remap Sources/ to a clean absolute placeholder without breaking .build/ModuleCache/*.pcm
+    # lookup during linking (remapping REPO_ROOT or SCRATCH_PATH causes ld *.pcm warnings);
+    # strip -S below removes all remaining STABS/N_OSO/N_AST debug paths from release binaries.
+    SWIFT_BUILD_FLAGS+=(
+        -Xswiftc -debug-prefix-map -Xswiftc "${REPO_ROOT}/Sources=/BatteryBullet/Sources"
+        -Xswiftc -file-prefix-map -Xswiftc "${REPO_ROOT}/Sources=/BatteryBullet/Sources"
+        -Xcc "-fdebug-prefix-map=${REPO_ROOT}/Sources=/BatteryBullet/Sources"
+        -Xcc "-ffile-prefix-map=${REPO_ROOT}/Sources=/BatteryBullet/Sources"
+    )
+fi
 
-BIN_DIR="$(swift build -c "$BUILD_CONFIG" --scratch-path "$SCRATCH_PATH" --show-bin-path)"
+swift build "${SWIFT_BUILD_FLAGS[@]}" --product BatteryBulletApp
+swift build "${SWIFT_BUILD_FLAGS[@]}" --product batterybulletd
+swift build "${SWIFT_BUILD_FLAGS[@]}" --product bb
+
+BIN_DIR="$(swift build "${SWIFT_BUILD_FLAGS[@]}" --show-bin-path)"
 APP_BIN="$BIN_DIR/BatteryBulletApp"
 DAEMON_BIN="$BIN_DIR/batterybulletd"
 CLI_BIN="$BIN_DIR/bb"
@@ -152,6 +165,12 @@ cp "$CLI_BIN" "$MACOS_DIR/bb"
 cp "$DAEMON_BIN" "$HELPERS_DIR/batterybulletd"
 chmod 755 "$MACOS_DIR/BatteryBulletApp" "$MACOS_DIR/bb" "$HELPERS_DIR/batterybulletd"
 
+# Strip STABS / debug map entries from release binaries so local build paths never ship
+if [[ "$BUILD_CONFIG" == "release" ]]; then
+    echo "==>     Stripping debug symbols from release binaries..."
+    strip -S "$MACOS_DIR/BatteryBulletApp" "$MACOS_DIR/bb" "$HELPERS_DIR/batterybulletd"
+fi
+
 # Metadata & resources
 cp "$INFO_PLIST_SRC" "$CONTENTS_DIR/Info.plist"
 cp "$ICNS_BUILD_PATH" "$RESOURCES_DIR/BatteryBullet.icns"
@@ -183,6 +202,15 @@ echo "==> [6/6] Verifying bundle integrity & codesign..."
 plutil -lint "$CONTENTS_DIR/Info.plist"
 plutil -lint "$RESOURCES_DIR/com.batterybullet.daemon.plist"
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+
+if [[ "$BUILD_CONFIG" == "release" && -n "${HOME:-}" && "$HOME" != "/" && ${#HOME} -gt 5 ]]; then
+    for bin in "$MACOS_DIR/BatteryBulletApp" "$MACOS_DIR/bb" "$HELPERS_DIR/batterybulletd"; do
+        if LC_ALL=C grep -aFq "$HOME" "$bin"; then
+            echo "error: release binary still contains local home path ($HOME): $bin" >&2
+            exit 1
+        fi
+    done
+fi
 
 BUNDLE_SIZE="$(du -sh "$APP_BUNDLE" | awk '{print $1}')"
 ARCHS="$(lipo -archs "$MACOS_DIR/BatteryBulletApp" 2>/dev/null || uname -m)"

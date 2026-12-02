@@ -87,12 +87,15 @@ else
     sudo ditto "$SOURCE_APP" "$DEST_APP"
 fi
 
-# Symlink bb CLI into /usr/local/bin/bb if writable, otherwise ~/.local/bin/bb
+# Symlink bb CLI into /opt/homebrew/bin/bb or /usr/local/bin/bb if writable, otherwise ~/.local/bin/bb
 BB_TARGET="$DEST_APP/Contents/MacOS/bb"
 CLI_LINK_PATH=""
 PATH_HINT=""
 
-if [[ -d "/usr/local/bin" && -w "/usr/local/bin" ]]; then
+if [[ -d "/opt/homebrew/bin" && -w "/opt/homebrew/bin" ]]; then
+    ln -sf "$BB_TARGET" "/opt/homebrew/bin/bb"
+    CLI_LINK_PATH="/opt/homebrew/bin/bb"
+elif [[ -d "/usr/local/bin" && -w "/usr/local/bin" ]]; then
     ln -sf "$BB_TARGET" "/usr/local/bin/bb"
     CLI_LINK_PATH="/usr/local/bin/bb"
 elif [[ ! -e "/usr/local/bin" && -w "/usr/local" ]]; then
@@ -120,9 +123,10 @@ echo ""
 echo "Next steps:"
 echo "  1. Launch BatteryBullet:"
 echo "       open /Applications/BatteryBullet.app"
-echo "  2. Install the privileged SMC helper daemon (required for hardware charge limits & MagSafe LED):"
-echo "       • One-click inside BatteryBullet -> Dashboard -> System & Daemon -> Install Daemon"
-echo "       • Or via Terminal: sudo \"$REPO_ROOT/Scripts/install-daemon.sh\""
+echo "  2. Install the privileged SMC helper daemon (for sub-80% / exact limits, Active Discharge, Cool-Charge fans & MagSafe LED):"
+echo "       • System Settings theme (default): BatteryBullet Settings… -> General -> Install Privileged Helper…"
+echo "       • Studio Instrument theme:         Dashboard -> System & Daemon -> Install Privileged Daemon"
+echo "       • Or via Terminal:                 sudo \"$REPO_ROOT/Scripts/install-daemon.sh\""
 echo "  3. Verify live hardware telemetry from Terminal:"
 echo "       bb status"
 echo "  4. Check for conflicting battery managers (AlDente, BatFi, batt, macOS Optimized Charging):"

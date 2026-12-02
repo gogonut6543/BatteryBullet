@@ -15,6 +15,7 @@ set -euo pipefail
 find_bb() {
     for candidate in \
         "$(command -v bb 2>/dev/null || true)" \
+        "/opt/homebrew/bin/bb" \
         "/usr/local/bin/bb" \
         "$HOME/.local/bin/bb" \
         "/Applications/BatteryBullet.app/Contents/MacOS/bb"; do
@@ -30,6 +31,6 @@ if BB_BIN="$(find_bb)"; then
     exec "$BB_BIN" status
 else
     echo "BatteryBullet CLI ('bb') not found."
-    echo "Install BatteryBullet via Scripts/install-app.sh or add /usr/local/bin to your PATH."
+    echo "Install BatteryBullet via Scripts/install-app.sh or symlink 'bb' into /opt/homebrew/bin or /usr/local/bin."
     exit 1
 fi

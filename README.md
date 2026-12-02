@@ -12,7 +12,7 @@
 [![Swift Native](https://img.shields.io/badge/Swift%205.10-100%25%20Native-F05138?style=flat-square&logo=swift&logoColor=white)](#architecture-overview)
 [![License: MIT](https://img.shields.io/badge/License-MIT-0EA5E9?style=flat-square)](LICENSE)
 
-*Built 100% natively in Swift, SwiftUI, AppKit, IOKit, IOReport, and AppleSMC — zero Electron bloat (~18 MB RAM / ~0.3% CPU in menu bar, 0.0% idle when closed), two live-switchable themes (**System Settings** & **Studio Instrument**), and full hardware visibility from USB-C PD voltage rails down to individual cell balance (`ΔmV`) and silicon power rails (`CPU / GPU / ANE / DRAM`).*
+*Built 100% natively in Swift, SwiftUI, AppKit, IOKit, IOReport, and AppleSMC — zero Electron bloat and zero Swift Charts GPU overhead (path-drawn `LightweightCharts`, `PaneDeck` + `@Observable` instant pane switching, full AppKit `NSWindow` teardown on close: ~18 MB RAM / ~0.3% CPU in menu bar, ~43–70 MB peak dashboard RAM, 0.0% idle when closed), two live-switchable themes (**System Settings** & **Studio Instrument**), and full hardware visibility from USB-C PD voltage rails down to individual cell balance (`ΔmV`) and silicon power rails (`CPU / GPU / ANE / DRAM`).*
 
 [Download v2.0.0](https://github.com/gogonut6543/BatteryBullet/releases/latest) · [Screenshots](#screenshots) · [vs. AlDente Pro](#batterybullet-v20-vs-aldente) · [CLI Reference](#bb-cli-reference) · [SMC Key Matrix](#apple-silicon-m1m5-smc--native-limit-matrix)
 
@@ -49,10 +49,10 @@ BatteryBullet includes **two live-switchable interface themes** (switch anytime 
 | ![System Settings Battery Light](docs/screenshots/system-settings-battery-light.png) | ![System Settings Battery Dark](docs/screenshots/system-settings-battery-dark.png) |
 | Native grouped `Form` layout with charge limit slider, Sailing Mode, Heat Protection, MagSafe LED, Cool-Charge Fan, and expandable USB-C PD rails | Identical calm native macOS hierarchy in Dark Mode with progressive `DisclosureGroup` hardware details |
 
-<div align="center">
-  <img src="docs/screenshots/system-settings-power-dark.png" alt="BatteryBullet System Settings Power & Usage Pane" width="780" /><br />
-  <sub><b>Power &amp; Usage Pane</b> — Live adapter/system/battery wattage, Apple Silicon <code>CPU / GPU / Neural Engine / Memory</code> breakdown, energy consumers, and Sleep History</sub>
-</div>
+| Power & Usage — Dark Mode | Battery Health — Dark Mode |
+| :---: | :---: |
+| ![System Settings Power & Usage](docs/screenshots/system-settings-power-dark.png) | ![System Settings Battery Health](docs/screenshots/system-settings-health-dark.png) |
+| Live adapter/system/battery wattage, path-drawn power/thermal chart, Apple Silicon `CPU / GPU / Neural Engine / Memory` breakdown, energy consumers, and Sleep History | Capacity health, cycle count, pack DC internal resistance (`mΩ`), 14-day capacity/temperature/resistance trends, individual cell voltages (`ΔmV`), and guided calibration |
 
 ### 2. Studio Instrument Theme *(Live-Switchable Hardware Console)*
 
@@ -119,8 +119,8 @@ BatteryBullet includes **two live-switchable interface themes** (switch anytime 
 | **Auto-Switching Smart Profiles & Routine Trainer** | **Yes** (Charger, Calendar Travel, Wi-Fi, High-Load, Schedule + Just-in-Time pre-charge) | No | Schedule only |
 | **Automatic Low Power Mode (Battery / AC)** | **Yes** (threshold trigger + non-intrusive AC restore) | No | No |
 | **Smart Native Notifications & Launch at Login** | **Yes** (rate-limited cable, heat, hog, travel, accessory alerts + `SMAppService`) | No | Partial |
-| **Native `bb` CLI with `--json` Output** | **Yes** (22 subcommands for control & telemetry scripting) | No | No |
-| **`batterybullet://` Shortcuts & Raycast Scripts** | **Yes** (17 deep-link routes + bundled Raycast commands) | No | Partial |
+| **Native `bb` CLI with `--json` Output** | **Yes** (24 subcommands + `help`/`--version` for control & telemetry scripting) | No | No |
+| **`batterybullet://` Shortcuts & Raycast Scripts** | **Yes** (19+ deep-link routes + bundled Raycast commands) | No | Partial |
 | **Competing Controller Conflict Detector** | **Yes** (AlDente, BatFi, `batt`, macOS Optimized Charging) | No | No |
 | **Price** | **$0 (MIT Open Source)** | Free | Paid license / subscription |
 
@@ -138,22 +138,20 @@ BatteryBullet includes **two live-switchable interface themes** (switch anytime 
 3. On first launch of an ad-hoc signed open-source build, right-click **BatteryBullet.app** -> **Open** (or clear quarantine via `xattr -dr com.apple.quarantine /Applications/BatteryBullet.app`).
 4. Optional: symlink the bundled `bb` CLI into your `PATH`:
    ```bash
-   ln -sf /Applications/BatteryBullet.app/Contents/MacOS/bb /usr/local/bin/bb
+   # Apple Silicon (Homebrew PATH — no sudo needed if /opt/homebrew/bin exists):
+   ln -sf /Applications/BatteryBullet.app/Contents/MacOS/bb /opt/homebrew/bin/bb
+
+   # Or standard /usr/local/bin:
+   sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/BatteryBullet.app/Contents/MacOS/bb /usr/local/bin/bb
    ```
 
-### Option 2 — Homebrew Cask
-Install directly using the bundled Cask definition in [`Resources/Homebrew/batterybullet.rb`](Resources/Homebrew/batterybullet.rb):
-```bash
-brew install --cask Resources/Homebrew/batterybullet.rb
-```
-
-### Option 3 — Build from Source
+### Option 2 — Build from Source
 Requires Xcode Command Line Tools (`Swift 5.10+`):
 ```bash
 git clone https://github.com/gogonut6543/BatteryBullet.git
 cd BatteryBullet
 
-# Build release binaries, generate BatteryBullet.icns, assemble & codesign dist/BatteryBullet.app
+# Build release binaries, strip debug paths, generate BatteryBullet.icns, assemble & codesign dist/BatteryBullet.app
 Scripts/bundle.sh --release
 
 # Install to /Applications/BatteryBullet.app and symlink 'bb' CLI
@@ -162,20 +160,25 @@ Scripts/install-app.sh
 
 > **Packaging a GitHub Release:** Run `Scripts/release.sh` to build `dist/BatteryBullet-v2.0.0-arm64.zip`, `dist/BatteryBullet-v2.0.0-arm64.dmg`, `dist/SHA256SUMS.txt`, and `dist/RELEASE_NOTES.md` in one step. Set `SWIFTPM_SCRATCH_PATH=/tmp/bb-build` (or pass `--scratch-path`) to isolate SwiftPM build artifacts.
 
+### Option 3 — Homebrew Tap Cask Template
+A ready-to-publish Homebrew Cask definition (including hardware-safe daemon restoration on uninstall) is provided at [`Resources/Homebrew/batterybullet.rb`](Resources/Homebrew/batterybullet.rb). Because modern Homebrew requires Casks to be installed from a tap rather than a local `.rb` path, copy it to `Casks/batterybullet.rb` in a tap repository and update `sha256` from `dist/SHA256SUMS.txt` once a GitHub Release is published.
+
 ### Installing the Privileged Helper Daemon
 All telemetry, silicon power rails, Sleep Forensics, connected devices, Routine Trainer, and macOS 27 native 80–100% charge limiting work **immediately without root**. Installing the minimal `com.batterybullet.daemon` LaunchDaemon unlocks sub-80% / exact charge limits, Active Discharge, Cool-Charge SMC fan curves, Automatic Low Power Mode, and MagSafe 3 LED control:
 
-- **In-App (Recommended):** Open BatteryBullet -> **Dashboard** -> **System & Daemon** -> **Install Daemon** (uses the standard macOS administrator dialog).
+- **In-App (Recommended):**
+  - *System Settings theme (default):* Click BatteryBullet in the menu bar -> **BatteryBullet Settings…** -> **General** -> **Install Privileged Helper…** *(uses the standard macOS administrator dialog)*.
+  - *Studio Instrument theme:* Open **Dashboard** -> **System & Daemon** -> **Install Privileged Daemon**.
 - **Via Terminal:**
   ```bash
   sudo Scripts/install-daemon.sh
   ```
 
 ### Clean Uninstall (Always Restores Normal Charging & Auto Fans)
-Uninstalling the daemon **automatically restores normal charging, MagSafe LED auto mode, and automatic macOS fan control (`F0md = 0x00`)** before unloading:
+Uninstalling the daemon **automatically restores normal charging, native limit (100%), MagSafe LED auto mode, and automatic macOS fan control (`F0md = 0x00`)** before unloading:
 ```bash
 sudo Scripts/uninstall-daemon.sh
-rm -rf /Applications/BatteryBullet.app /usr/local/bin/bb
+rm -rf /Applications/BatteryBullet.app /opt/homebrew/bin/bb /usr/local/bin/bb
 ```
 
 ### Running Self-Tests
@@ -193,32 +196,32 @@ BatteryBullet separates unprivileged UI, telemetry, and intelligence from privil
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │  User Space (Unprivileged)                                                   │
-│  ┌────────────────────────────────┐     ┌──────────────────────────────────┐ │
-│  │ BatteryBullet.app (SwiftUI)    │     │ bb CLI / Raycast / Shortcuts     │ │
-│  │ • MenuBarExtra (5 live styles) │     │ • 22 commands (ANSI & --json)    │ │
-│  │ • Floating Mini-HUD (⌘⇧B)      │     │ • batterybullet:// URL router    │ │
-│  │ • 5-Tab Instrument Dashboard   │     └────────────────┬─────────────────┘ │
-│  │ • Smart Native Notifications   │                      │                   │
-│  └───────────────┬────────────────┘                      │                   │
-│                  │            BatteryBulletIPC           │                   │
-│                  └───────────────────┬───────────────────┘                   │
-│                                      │ AF_UNIX JSON-Lines                    │
-│                         /var/run/batterybullet.sock                          │
-├──────────────────────────────────────┼───────────────────────────────────────┤
+│  ┌────────────────────────────────────┐   ┌────────────────────────────────┐ │
+│  │ BatteryBullet.app (SwiftUI+AppKit) │   │ bb CLI / Raycast / Shortcuts   │ │
+│  │ • MenuBarExtra (5 live styles)     │   │ • 24 commands (+ help/version) │ │
+│  │ • System Settings & Studio Themes  │   │ • --json output on all reads   │ │
+│  │ • PaneDeck + LightweightCharts     │   │ • batterybullet:// URL router  │ │
+│  │ • Floating Mini-HUD (⌘⇧B) & Alerts │   └───────────────┬────────────────┘ │
+│  └──────────────────┬─────────────────┘                   │                  │
+│                     │           BatteryBulletIPC          │                  │
+│                     └───────────────────┬─────────────────┘                  │
+│                                         │ AF_UNIX JSON-Lines                 │
+│                            /var/run/batterybullet.sock                       │
+├─────────────────────────────────────────┼────────────────────────────────────┤
 │  Privileged Helper (root LaunchDaemon — com.batterybullet.daemon)            │
-│  ┌───────────────────────────────────▼─────────────────────────────────────┐ │
+│  ┌──────────────────────────────────────▼──────────────────────────────────┐ │
 │  │ batterybulletd (/Library/PrivilegedHelperTools/batterybulletd)          │ │
-│  │ • Deterministic ControlEngine (Limit, Sailing, Heat Guard, Top-Up,      │ │
-│  │   Active Discharge w/ 15% safety floor, 6-Stage Calibration, LED Sync)  │ │
+│  │ • Adaptive 2s active / 8s steady ControlEngine (Limit, Sailing, Heat,   │ │
+│  │   Top-Up, Active Discharge w/ 15% floor, Calibration, LED Sync)         │ │
+│  │ • Non-blocking macOS 27 NativeChargeLimit confirmation state machine    │ │
 │  │ • Cool-Charge Acoustic Fan Engine (F0md/F0Tg hysteresis + safe restore) │ │
-│  │ • Automatic Low Power Mode controller (pmset battery/AC automation)     │ │
-│  │ • SleepWatcher (IORegisterForSystemPower + IOPMAssertion)               │ │
-│  └───────────────────────────────────┬─────────────────────────────────────┘ │
-├──────────────────────────────────────┼───────────────────────────────────────┤
-│  Hardware & Telemetry Layer          │                                       │
-│  ┌───────────────────────────────────▼─────────────────────────────────────┐ │
+│  │ • Automatic Low Power Mode (pmset) & SleepWatcher (IORegisterForPower)  │ │
+│  └──────────────────────────────────────┬──────────────────────────────────┘ │
+├─────────────────────────────────────────┼────────────────────────────────────┤
+│  Hardware & Telemetry Layer             │                                    │
+│  ┌──────────────────────────────────────▼──────────────────────────────────┐ │
 │  │ BatteryBulletHardware + CSMCKit (C / Objective-C / Swift)               │ │
-│  │ • NativeChargeLimit (macOS 27 firmware limiter via BBNativeLimit.m)     │ │
+│  │ • NativeChargeLimit & LocalNativeControl (macOS 27 via BBNativeLimit.m) │ │
 │  │ • AppleSMC Adaptive Driver (M1–M5 auto-probe, cells, thermals, fans)    │ │
 │  │ • IOReportPowerReader (CPU / GPU / ANE / DRAM / Other Energy Model)     │ │
 │  │ • IOKitBatteryReader, ConnectedDevicesReader, SleepForensicsReader      │ │
@@ -229,14 +232,14 @@ BatteryBullet separates unprivileged UI, telemetry, and intelligence from privil
 
 ### Swift Package Targets
 - **`CSMCKit`**: Lightweight C + Objective-C bridge for `AppleSMC` (`IOConnectCallStructMethod`), `BBNativeLimit.m` (macOS 27 native charge limit), `libIOReport.dylib` dynamic loader, and `proc_pid_rusage` sampling.
-- **`BatteryBulletCore`**: Shared `Codable`/`Sendable` domain contracts (`TelemetryModels`, `PolicyModels`, `IPCModels`, `LongevityModels`, `V2Models`).
-- **`BatteryBulletHardware`**: `IOKitBatteryReader`, `SMCSensorReader`, adaptive `SMCHardwareController`, `NativeChargeLimit`, `SMCFanController`, `IOReportPowerReader`, `ConnectedDevicesReader`, `SleepForensicsReader`, `ChargerFingerprintStore`, `EnergyMonitor`, and `ConflictDetector`.
-- **`BatteryBulletIPC`**: POSIX `AF_UNIX` client/server (`UnixSocketIPC`), `ControlEngine`, `NativeLimitPlanner`, and admin-prompt `DaemonInstaller`.
-- **`BatteryBulletDaemon` (`batterybulletd`)**: 2-second hardware control loop, Cool-Charge fan hysteresis, Low Power Mode automation, sleep hooks, and atomic policy persistence.
+- **`BatteryBulletCore`**: Shared `Codable`/`Sendable` domain contracts (`TelemetryModels`, `PolicyModels`, `IPCModels`, `LongevityModels`, `V2Models`, `LayoutMath`).
+- **`BatteryBulletHardware`**: `IOKitBatteryReader`, `SMCSensorReader`, adaptive `SMCHardwareController`, `NativeChargeLimit`, `LocalNativeControl` (rootless macOS 27 fallback), `SMCFanController`, `IOReportPowerReader`, `ConnectedDevicesReader`, per-wake cached `SleepForensicsReader`, `ChargerFingerprintStore`, `EnergyMonitor`, and `ConflictDetector`.
+- **`BatteryBulletIPC`**: POSIX `AF_UNIX` client/server (`UnixSocketIPC`), deterministic `ControlEngine` / `DaemonTickScheduler`, `NativeLimitPlanner`, and admin-prompt `DaemonInstaller`.
+- **`BatteryBulletDaemon` (`batterybulletd`)**: Adaptive `2s` active / `8s` steady-state hardware control loop, non-blocking macOS 27 native limit confirmation, Cool-Charge fan hysteresis, Low Power Mode automation, sleep hooks, and atomic policy persistence.
 - **`BatteryBulletIntelligence`**: `LongevityStore` (30-day JSONL + daily rollups + CSV/JSON export), `LongevityAnalyzer`, `RoutineTrainer` (weekly unplug histograms + `ΔV/ΔI` internal resistance `mΩ`), `AutomationEngine` (charger-bound priority + anti-flap `AutoSwitchCoordinator`), and `URLSchemeRouter`.
-- **`BatteryBulletApp`**: Native SwiftUI + AppKit menu bar instrument, Floating Mini-HUD (`⌘⇧B`), `SmartNotificationManager`, and 5-tab dashboard.
+- **`BatteryBulletApp`**: Native SwiftUI + AppKit menu bar instrument with dual live-switchable **System Settings** (default) and **Studio Instrument** themes, `PaneDeck` + `PaneScope` + `@Observable` instant pane switching with hidden-pane backing reclamation, AppKit-owned Dashboard `NSWindow` teardown on close, custom path-drawn `LightweightCharts` (zero Swift Charts dependency), Floating Mini-HUD (`⌘⇧B`), and `SmartNotificationManager`.
 - **`BatteryBulletCLI` (`bb`)**: Scriptable terminal tool with flush Unicode box tables and `--json`.
-- **`BatteryBulletSelfTest` (`bb-test`)**: Self-contained read-only hardware, daemon, IPC, and intelligence verification suite.
+- **`BatteryBulletSelfTest` (`bb-test`)**: Self-contained read-only hardware, daemon, native limit, IPC, and intelligence verification suite.
 
 ---
 
@@ -251,7 +254,7 @@ Every inspection command supports `--json` for seamless scripting with `jq`, Ray
 | `bb rails [--json]` | Live Apple Silicon `CPU / GPU / ANE / DRAM / Other` power rail wattage bars |
 | `bb sleep [--json]` | Overnight Vampire-Drain Detective: 24–48h sleep sessions, `% lost`, DarkWakes, wake culprits & active assertions |
 | `bb devices [--json]` | Connected Bluetooth & HID accessory batteries (AirPods L/R/Case, Magic Keyboard/Trackpad/Mouse, controllers) |
-| `bb chargers [--json] [rename <sig> <name>]` | Saved USB-C power bricks, rated vs. negotiated W, efficiency loss %, and throttled-cable warnings |
+| `bb chargers [--json] [rename <sig> <name> \| bind <sig> <profile\|none>]` | Saved USB-C power bricks, rated vs. negotiated W, throttled-cable warnings, and Smart Profile binding |
 | `bb routine [--json]` | Learned weekly unplug routine, Just-in-Time pre-charge prediction, and pack internal resistance (`mΩ`) |
 | `bb pd [--json]` | Connected USB-C adapter specs, negotiated V/A, and full `UsbHvcMenu` PDO rail matrix |
 | `bb cells [--json]` | Individual cell voltages (`BC1V`/`BC2V`/`BC3V` in mV) and imbalance (`ΔmV`) balance grade |
@@ -277,7 +280,7 @@ Every inspection command supports `--json` for seamless scripting with `jq`, Ray
 | `bb help` / `bb --version` | Prints full usage guide or version |
 
 ### Shortcuts & Raycast Integration
-BatteryBullet registers the `batterybullet://` URL scheme (`batterybullet://limit?percent=80`, `batterybullet://topup`, `batterybullet://hud/toggle`, `batterybullet://fan?mode=cool`, `batterybullet://lowpower?auto=true&threshold=30`, etc.) and ships ready-to-use Raycast scripts in [`Resources/Shortcuts/`](Resources/Shortcuts/). See [`Resources/Shortcuts/shortcuts-guide.md`](Resources/Shortcuts/shortcuts-guide.md) for all 17 routes and Apple Shortcuts recipes.
+BatteryBullet registers the `batterybullet://` URL scheme (`batterybullet://limit?percent=80`, `batterybullet://topup`, `batterybullet://hud/toggle`, `batterybullet://fan?mode=cool`, `batterybullet://lowpower?auto=true&threshold=30`, `batterybullet://restore`, etc.) and ships ready-to-use Raycast scripts in [`Resources/Shortcuts/`](Resources/Shortcuts/). See [`Resources/Shortcuts/shortcuts-guide.md`](Resources/Shortcuts/shortcuts-guide.md) for all 19+ routes and Apple Shortcuts recipes.
 
 ---
 
@@ -305,7 +308,7 @@ BatteryBullet dynamically probes the host hardware at startup and adapts cleanly
 
 ## Conflict Resolution Guide
 
-Only **one** battery controller should manage charge limits at a time. Competing helpers writing `CHTE`/`CH0B`/`CHIE`/`ACLC` simultaneously can cause charge cycling or stuck MagSafe LEDs. Run `bb conflicts` (or inspect **Dashboard -> System & Daemon**) to audit your Mac.
+Only **one** battery controller should manage charge limits at a time. Competing helpers writing `CHTE`/`CH0B`/`CHIE`/`ACLC` simultaneously can cause charge cycling or stuck MagSafe LEDs. Run `bb conflicts` (or inspect **BatteryBullet Settings… -> General**, or **Dashboard -> System & Daemon** in Studio theme) to audit your Mac.
 
 ### AlDente / AlDente Pro
 1. Open AlDente, reset its charge limit to **100%**, disable Sailing Mode / Heat Protection, and quit the app.
@@ -339,6 +342,7 @@ On macOS 14–26, macOS's built-in ML limiter writes its own firmware cap (`CHLT
 - **100% Local & Offline:** Telemetry history (`~/Library/Application Support/BatteryBullet/`), learned routines, charger fingerprints, and CSV/JSON exports stay strictly on your Mac — zero analytics, zero telemetry upload, zero cloud dependencies.
 - **Optional Calendar Access (`NSCalendarsFullAccessUsageDescription`):** Used *only* if you enable the **Travel Ready** profile to scan upcoming event titles for travel keywords (`flight`, `airport`, `trip`) and automatically Top-Up before departure.
 - **Optional Location Access (`NSLocationWhenInUseUsageDescription`):** Required by macOS solely to read the current Wi-Fi SSID via `CoreWLAN` for optional Wi-Fi location profiles. Coordinates are never read, stored, or transmitted.
+- **Security Model:** See [SECURITY.md](SECURITY.md) for details on privilege separation, `getpeereid` IPC authentication, hardware-restore guarantees, and vulnerability reporting.
 
 ---
 

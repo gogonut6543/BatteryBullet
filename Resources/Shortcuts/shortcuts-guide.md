@@ -25,11 +25,12 @@ Every URL below can be triggered via `open "batterybullet://..."` in Terminal or
 | **Resume Policy** | `batterybullet://resume` | Clears manual pause and resumes normal policy enforcement. |
 | **MagSafe LED Control** | `batterybullet://led?mode=sync` | Sets MagSafe LED mode: `auto`, `off`, `green`, `amber`, or `sync`. |
 | **Floating HUD Control** | `batterybullet://hud/toggle` (`hud/show`, `hud/hide`) | Shows, hides, or toggles the translucent floating Telemetry Mini-HUD (`⌘⇧B`). |
-| **Open Instrument Dashboard** | `batterybullet://dashboard` | Opens and focuses the full 5-tab BatteryBullet Instrument Dashboard window. |
-| **Cool-Charge Fan Control** | `batterybullet://fan?mode=cool` / `batterybullet://fan?mode=auto` | Enables Cool-Charge acoustic fan assist or restores automatic macOS fan control. |
+| **Open Settings / Dashboard** | `batterybullet://dashboard` | Opens and focuses the BatteryBullet Settings / Instrument Dashboard window. |
+| **Cool-Charge Fan Control** | `batterybullet://fan?mode=cool` / `batterybullet://fan?mode=auto` / `batterybullet://fan?mode=rpm&rpm=3600` | Enables Cool-Charge acoustic fan assist, sets a specific RPM target (`1500`–`6500`), or restores automatic macOS fan control. |
 | **Auto Low Power Mode** | `batterybullet://lowpower?auto=true&threshold=30` | Enables automatic Low Power Mode on battery at the given threshold (or `auto=false`). |
 | **Start Calibration** | `batterybullet://calibrate/start` | Starts the guided 6-stage battery calibration workflow. |
 | **Cancel Calibration** | `batterybullet://calibrate/cancel` | Aborts calibration safely and restores your active charge policy. |
+| **Restore Defaults** | `batterybullet://restore` | Resets active policy, stops discharge/calibration, and restores normal macOS charging & auto fan control. |
 
 ---
 
@@ -56,7 +57,8 @@ Every URL below can be triggered via `open "batterybullet://..."` in Terminal or
 1. Create a shortcut named **Battery Telemetry**.
 2. Add **Run Shell Script** (`/bin/zsh`):
    ```zsh
-   /usr/local/bin/bb status
+   export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+   bb status
    ```
 3. Add **Show Result** (or **Show Notification**) wired to the Shell Script output.
 
@@ -89,7 +91,7 @@ bb status [--json]                       # Live SoC, wall/system/battery watts, 
 bb rails [--json]                        # Live Apple Silicon CPU / GPU / ANE / DRAM / Other watt breakdown
 bb sleep [--json]                        # Overnight Vampire-Drain Detective: sleep sessions, DarkWakes, assertions
 bb devices [--json]                      # Connected Bluetooth & HID peripheral batteries (AirPods, Magic accessories)
-bb chargers [--json] [rename <sig> <name>] # Named USB-C bricks, rated vs negotiated W, throttled-cable detection
+bb chargers [--json] [rename <sig> <name> | bind <sig> <profile|none>] # Named USB-C bricks, cable health & profile binding
 bb routine [--json]                      # Learned unplug routine, Just-in-Time pre-charge window, internal resistance (mΩ)
 bb pd [--json]                           # Negotiated USB-C Power Delivery voltage/current + full PDO rail matrix
 bb cells [--json]                        # Individual cell voltages (BC1V/BC2V/BC3V mV) + pack delta (ΔmV) grade

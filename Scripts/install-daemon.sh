@@ -17,6 +17,7 @@ find_daemon_binary() {
         return 0
     fi
     local candidates=(
+        "${REPO_ROOT}/Helpers/batterybulletd"
         "${REPO_ROOT}/dist/BatteryBullet.app/Contents/Resources/Helpers/batterybulletd"
         "${REPO_ROOT}/.build/release/batterybulletd"
         "${REPO_ROOT}/.build/debug/batterybulletd"
@@ -75,6 +76,8 @@ cat > "${PLIST_DEST}" <<EOF
     <true/>
     <key>ProcessType</key>
     <string>Standard</string>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
     <key>StandardOutPath</key>
     <string>${LOG_PATH}</string>
     <key>StandardErrorPath</key>

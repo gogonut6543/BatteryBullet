@@ -1019,7 +1019,7 @@ struct BatteryBulletCLIMain {
             cmdRow("bb hogs", "Top per-app energy consumers & minutes saved"),
             cmdRow("bb sleep", "Overnight vampire-drain sessions, DarkWakes & assertions"),
             cmdRow("bb devices", "Connected AirPods, Magic Keyboard/Mouse & HID batteries"),
-            cmdRow("bb chargers [rename <sig> <name>]", "USB-C charger fingerprints, cable health & profile binds"),
+            cmdRow("bb chargers [rename|bind <sig> <val>]", "USB-C charger fingerprints, cable health & profile binds"),
             cmdRow("bb routine", "Learned unplug routine, pre-charge ETA & pack mΩ"),
             cmdRow("bb health", "Longevity Score, Grade, cycle projection & tips"),
             cmdRow("bb conflicts", "Scan for competing limiters (AlDente, BatFi, batt)"),
