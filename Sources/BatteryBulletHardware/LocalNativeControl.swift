@@ -10,7 +10,7 @@ public final class LocalNativeControl: @unchecked Sendable {
     public static let shared = LocalNativeControl()
 
     private static let previousLimitKey = "BatteryBullet.local.limitBeforeTopUp"
-    private static let needsDaemon = "needs the privileged daemon (System & Daemon tab, or 'bb daemon install')"
+    private static let needsDaemon = "needs the privileged daemon (BatteryBullet Settings -> General, Dashboard -> System & Daemon, or 'bb daemon install')"
 
     private let limiter: NativeLimiting
     private let defaults: UserDefaults
@@ -55,12 +55,10 @@ public final class LocalNativeControl: @unchecked Sendable {
             return DaemonResponse(ok: true, message: "ok", status: status())
 
         case .setLimit(let percent):
-            defaults.removeObject(forKey: Self.previousLimitKey)
-            return applyTarget(percent)
+            return applyTarget(percent, clearPreviousLimitOnSuccess: true)
 
         case .setPolicy(let policy):
-            defaults.removeObject(forKey: Self.previousLimitKey)
-            return applyTarget(policy.isEnabled ? policy.chargeLimit : 100)
+            return applyTarget(policy.isEnabled ? policy.chargeLimit : 100, clearPreviousLimitOnSuccess: true)
 
         case .startTopUp:
             let current = limiter.currentState()?.effectiveLimit ?? 100
@@ -71,11 +69,11 @@ public final class LocalNativeControl: @unchecked Sendable {
 
         case .cancelTopUp:
             let previous = defaults.integer(forKey: Self.previousLimitKey)
-            defaults.removeObject(forKey: Self.previousLimitKey)
             guard previous > 0 else {
+                defaults.removeObject(forKey: Self.previousLimitKey)
                 return DaemonResponse(ok: true, message: "No Top-Up in progress", status: status())
             }
-            return applyTarget(previous, successPrefix: "Top-Up cancelled")
+            return applyTarget(previous, successPrefix: "Top-Up cancelled", clearPreviousLimitOnSuccess: true)
 
         case .startDischarge(let targetPercent):
             // macOS drains down to a lowered limit by itself, so a discharge is just a lower target.
@@ -83,8 +81,7 @@ public final class LocalNativeControl: @unchecked Sendable {
             return applyTarget(targetPercent ?? current, successPrefix: "Draining to target")
 
         case .restoreDefaults:
-            defaults.removeObject(forKey: Self.previousLimitKey)
-            return applyTarget(100, successPrefix: "Restored normal charging")
+            return applyTarget(100, successPrefix: "Restored normal charging", clearPreviousLimitOnSuccess: true)
 
         case .stopDischarge:
             return DaemonResponse(ok: true, message: "Nothing to stop: macOS holds the limit itself", status: status())
@@ -123,11 +120,18 @@ public final class LocalNativeControl: @unchecked Sendable {
 
     // MARK: - Helpers
 
-    private func applyTarget(_ target: Int, successPrefix: String? = nil) -> DaemonResponse {
+    private func applyTarget(
+        _ target: Int,
+        successPrefix: String? = nil,
+        clearPreviousLimitOnSuccess: Bool = false
+    ) -> DaemonResponse {
         let result = limiter.apply(target: target)
         cachedState = nil
         switch result {
         case .success(let detail):
+            if clearPreviousLimitOnSuccess {
+                defaults.removeObject(forKey: Self.previousLimitKey)
+            }
             let message = successPrefix.map { "\($0): \(detail)" } ?? detail
             lastAction = message
             return DaemonResponse(ok: true, message: message, status: status())
@@ -144,10 +148,11 @@ public final class LocalNativeControl: @unchecked Sendable {
     /// Without a daemon nothing else ends a Top-Up, so put the old limit back once the battery is full.
     private func finishTopUpIfFull() {
         let previous = defaults.integer(forKey: Self.previousLimitKey)
-        guard previous > 0, let telemetry = readTelemetry() else { return }
+        guard previous > 0, let telemetry = freshTelemetry() else { return }
         guard telemetry.isFullyCharged || telemetry.stateOfCharge >= 100 else { return }
-        defaults.removeObject(forKey: Self.previousLimitKey)
         if case .success(let detail) = limiter.apply(target: previous) {
+            defaults.removeObject(forKey: Self.previousLimitKey)
+            cachedState = nil
             lastAction = "Top-Up finished: \(detail)"
         }
     }
@@ -194,7 +199,7 @@ public final class LocalNativeControl: @unchecked Sendable {
         policy.magSafeLED = .auto
 
         return DaemonStatus(
-            daemonVersion: "1.0.0 (no daemon)",
+            daemonVersion: "2.0.0 (no daemon)",
             isRunningAsRoot: false,
             isConnectedToHardware: true,
             uptimeSeconds: 0,

@@ -37,14 +37,31 @@ public protocol NativeLimiting: Sendable {
     /// which can block for several seconds.
     func apply(target: Int) -> Result<String, HardwareError>
     /// Writes `target` and returns at once. A `.pending` result means the write went through but
-    /// macOS has not applied it yet; call again later to find out.
+    /// macOS has not applied it yet; poll `checkConfirmation(target:)` later to find out.
     func request(target: Int) -> Result<NativeLimitRequestOutcome, HardwareError>
+    /// Checks whether macOS has confirmed `target` without issuing another write or notification.
+    func checkConfirmation(target: Int) -> Result<NativeLimitRequestOutcome, HardwareError>
 }
 
 public extension NativeLimiting {
     /// Limiters that confirm immediately can rely on `apply`.
     func request(target: Int) -> Result<NativeLimitRequestOutcome, HardwareError> {
         apply(target: target).map { .confirmed($0) }
+    }
+
+    /// Default read-only confirmation check inspects `currentState()` without mutating hardware.
+    func checkConfirmation(target: Int) -> Result<NativeLimitRequestOutcome, HardwareError> {
+        guard isSupported else {
+            return .failure(.unsupportedOnThisHardware("macOS charge limit service is unavailable"))
+        }
+        guard let state = currentState() else {
+            return .success(.pending("macOS charge limit state is currently unavailable"))
+        }
+        let effective = NativeChargeLimit.resolve(target: target, available: state.available, exact: false)
+        if state.effectiveLimit == effective {
+            return .success(.confirmed("macOS limit confirmed at \(NativeChargeLimit.describe(effective))"))
+        }
+        return .success(.pending("macOS did not confirm the \(effective)% limit (slider: \(state.effectiveLimit)%)"))
     }
 }
 
@@ -113,17 +130,25 @@ public final class NativeChargeLimit: NativeLimiting, @unchecked Sendable {
         sliderLimit: Int?,
         usedSlider: Bool
     ) -> Confirmation {
-        if let registered, !registered.isEmpty {
-            // Multiple active rows enforce the lowest cap; require the effective cap to match ours.
-            return registered.min() == wanted ? .enforced : .mismatch
+        if let registered {
+            if !registered.isEmpty {
+                // Multiple active rows enforce the lowest cap; require the effective cap to match ours.
+                return registered.min() == wanted ? .enforced : .mismatch
+            }
+            // Nothing registered (on battery, or the limiter is off).
+            if usedSlider {
+                return sliderLimit == wanted ? .accepted : .mismatch
+            }
+            // Exact targets cannot be read back through the slider; trust the saved preference
+            // until a charger is connected and macOS registers it.
+            return .accepted
         }
-        // Nothing registered (on battery, or the limiter is off).
+        // `pmset -g battlimit` failed or returned an unrecognized format.
         if usedSlider {
             return sliderLimit == wanted ? .accepted : .mismatch
         }
-        // Exact targets cannot be read back through the slider; trust the saved preference
-        // until a charger is connected and macOS registers it.
-        return .accepted
+        // Exact targets have no slider fallback; never guess when `pmset` is unreadable.
+        return .mismatch
     }
 
     /// Picks the limit to request: the exact target when allowed, otherwise the nearest one on offer.
@@ -152,11 +177,63 @@ public final class NativeChargeLimit: NativeLimiting, @unchecked Sendable {
         }
     }
 
+    private static let pmsetTimeoutSeconds: TimeInterval = 5.0
+
+    private struct ObservedConfirmation {
+        let confirmation: Confirmation
+        let registered: [Int]?
+        let state: NativeLimitState?
+
+        func pendingDescription(effective: Int) -> String {
+            let enforced = registered.map { $0.isEmpty ? "none" : $0.map { "\($0)%" }.joined(separator: ", ") } ?? "unknown"
+            let slider = state.map { "\($0.effectiveLimit)%" } ?? "unknown"
+            return "macOS did not confirm the \(effective)% limit (enforcing: \(enforced); slider: \(slider))"
+        }
+    }
+
+    private func observeState(wanted: Int, usesSlider: Bool) -> ObservedConfirmation {
+        let registered = registeredTargets()
+        let state = currentState()
+        let status = Self.confirmation(
+            wanted: wanted,
+            registered: registered,
+            sliderLimit: state?.effectiveLimit,
+            usedSlider: usesSlider
+        )
+        return ObservedConfirmation(confirmation: status, registered: registered, state: state)
+    }
+
     /// macOS applies an exact target on its own schedule, often ten seconds or more after it is
     /// written, and the only call that forces an immediate update resets the limit to 80%. So this
     /// writes the target, looks once, and reports `.pending` instead of waiting.
     public func request(target: Int) -> Result<NativeLimitRequestOutcome, HardwareError> {
         submit(target: target, confirmAttempts: 1)
+    }
+
+    /// Read-only confirmation check: inspects macOS's current state once without writing or
+    /// posting a Darwin reload notification.
+    public func checkConfirmation(target: Int) -> Result<NativeLimitRequestOutcome, HardwareError> {
+        guard isSupported else {
+            return .failure(.unsupportedOnThisHardware("macOS charge limit service is unavailable"))
+        }
+        let available = availableLimits()
+        let exact = supportsExactTargets
+        let effective = Self.resolve(target: target, available: available, exact: exact)
+        let roundedNote = effective == min(100, max(1, target))
+            ? ""
+            : " (asked for \(target)%; below \(available.first ?? 80)% needs the privileged daemon)"
+
+        let usesSlider = available.contains(effective)
+        let observed = observeState(wanted: effective, usesSlider: usesSlider)
+        switch observed.confirmation {
+        case .enforced:
+            return .success(.confirmed("macOS limit set to \(Self.describe(effective))\(roundedNote)"))
+        case .accepted:
+            let pending = effective < 100 ? "; it takes effect when a charger is connected" : ""
+            return .success(.confirmed("macOS limit set to \(Self.describe(effective))\(pending)\(roundedNote)"))
+        case .mismatch:
+            return .success(.pending(observed.pendingDescription(effective: effective)))
+        }
     }
 
     private func submit(target: Int, confirmAttempts: Int) -> Result<NativeLimitRequestOutcome, HardwareError> {
@@ -171,19 +248,11 @@ public final class NativeChargeLimit: NativeLimiting, @unchecked Sendable {
             : " (asked for \(target)%; below \(available.first ?? 80)% needs the privileged daemon)"
 
         let usesSlider = available.contains(effective)
-        func check() -> Confirmation {
-            Self.confirmation(
-                wanted: effective,
-                registered: registeredTargets(),
-                sliderLimit: currentState()?.effectiveLimit,
-                usedSlider: usesSlider
-            )
-        }
 
         // Nothing to do when the limit is already in place. Exact targets are only skipped once
         // macOS is visibly enforcing them, because they cannot be read back any other way.
-        let before = check()
-        if before == .enforced || (before == .accepted && usesSlider) {
+        let before = observeState(wanted: effective, usesSlider: usesSlider)
+        if before.confirmation == .enforced || (before.confirmation == .accepted && usesSlider) {
             return .success(.confirmed("macOS limit already \(Self.describe(effective))\(roundedNote)"))
         }
 
@@ -202,7 +271,10 @@ public final class NativeChargeLimit: NativeLimiting, @unchecked Sendable {
                 }
             }
         } else {
-            if currentState()?.enabled != true,
+            // Only call `enableMCL:` when macOS explicitly reports the limiter is disabled;
+            // on transient XPC failure (`state == nil`), avoid calling `enableMCL:` since it
+            // resets the active limit to 80%.
+            if before.state?.enabled == false,
                !bb_native_limit_enable(&errorBuffer, errorBuffer.count) {
                 return failure("macOS refused to switch its charge limit on")
             }
@@ -213,8 +285,11 @@ public final class NativeChargeLimit: NativeLimiting, @unchecked Sendable {
 
         // Only report success once macOS itself shows the new limit.
         let attempts = max(1, confirmAttempts)
+        var lastObserved: ObservedConfirmation?
         for attempt in 0..<attempts {
-            switch check() {
+            let observed = observeState(wanted: effective, usesSlider: usesSlider)
+            lastObserved = observed
+            switch observed.confirmation {
             case .enforced:
                 return .success(.confirmed("macOS limit set to \(Self.describe(effective))\(roundedNote)"))
             case .accepted:
@@ -227,10 +302,9 @@ public final class NativeChargeLimit: NativeLimiting, @unchecked Sendable {
                 Thread.sleep(forTimeInterval: Self.confirmInterval)
             }
         }
-        let enforced = registeredTargets().map { $0.isEmpty ? "none" : $0.map { "\($0)%" }.joined(separator: ", ") } ?? "unknown"
-        let slider = currentState().map { "\($0.effectiveLimit)%" } ?? "unknown"
-        return .success(.pending(
-            "macOS did not confirm the \(effective)% limit (enforcing: \(enforced); slider: \(slider))"))
+        let detail = lastObserved?.pendingDescription(effective: effective)
+            ?? "macOS did not confirm the \(effective)% limit"
+        return .success(.pending(detail))
     }
 
     static func describe(_ limit: Int) -> String {
@@ -239,7 +313,7 @@ public final class NativeChargeLimit: NativeLimiting, @unchecked Sendable {
 
     // MARK: - Reading what macOS registered
 
-    private static func runPmsetBattLimit() -> String? {
+    private static func runPmsetBattLimit(timeout: TimeInterval = pmsetTimeoutSeconds) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         process.arguments = ["-g", "battlimit"]
@@ -254,10 +328,74 @@ public final class NativeChargeLimit: NativeLimiting, @unchecked Sendable {
         } catch {
             return nil
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+
+        let deadline = ProcessInfo.processInfo.systemUptime + max(0.5, timeout)
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var timedOut = false
+
+        withExtendedLifetime(pipe) {
+            let fd = pipe.fileHandleForReading.fileDescriptor
+            while true {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                if remaining <= 0 {
+                    timedOut = true
+                    break
+                }
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let waitMs = max(1, Int32(min(remaining, 1.0) * 1000.0))
+                let ready = Darwin.poll(&pfd, 1, waitMs)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if ready == 0 {
+                    continue
+                }
+                let n = Darwin.read(fd, &buffer, buffer.count)
+                if n > 0 {
+                    data.append(contentsOf: buffer[0..<n])
+                    if data.count > 256 * 1024 { break }
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
+
+        if timedOut {
+            terminateAndReap(process)
+            return nil
+        }
+
+        let exitDeadline = max(deadline, ProcessInfo.processInfo.systemUptime + 1.0)
+        while process.isRunning && ProcessInfo.processInfo.systemUptime < exitDeadline {
+            usleep(10_000)
+        }
+        if process.isRunning {
+            terminateAndReap(process)
+            return nil
+        }
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+
+    private static func terminateAndReap(_ process: Process) {
+        if process.isRunning {
+            process.terminate()
+            let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+            while process.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
+                usleep(20_000)
+            }
+            if process.isRunning {
+                _ = Darwin.kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        process.waitUntilExit()
     }
 
     /// Parses `pmset -g battlimit`. Returns the active manual limits, an empty list when none are

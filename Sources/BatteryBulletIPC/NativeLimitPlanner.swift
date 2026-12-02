@@ -29,6 +29,9 @@ public enum NativeLimitPlanner {
 
         case .calibrating:
             if decision.disableAdapter {
+                if decision.updatedCalibration.phase == .returningToLimit {
+                    return limit
+                }
                 let low = decision.updatedCalibration.lowTargetPercent
                 return min(100, max(floor, low))
             }

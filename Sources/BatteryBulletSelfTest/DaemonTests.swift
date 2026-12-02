@@ -578,14 +578,42 @@ func runDaemonTests() -> BBTestSuiteResult {
         // local control, otherwise the app would set a second limit behind the daemon's back.
         r.expect(BatteryBulletIPCClient.meansDaemonIsRunning(IPCError.timeout), "A timed-out request means a daemon is running (no local fallback)")
         r.expect(BatteryBulletIPCClient.meansDaemonIsRunning(IPCError.malformedMessage("Empty response from daemon")), "A broken reply means a daemon is running (no local fallback)")
+        r.expect(BatteryBulletIPCClient.meansDaemonIsRunning(IPCError.connectFailed("/var/run/batterybullet.sock", EAGAIN)), "EAGAIN (full listen backlog) means a daemon is running (no local fallback)")
+        r.expect(BatteryBulletIPCClient.meansDaemonIsRunning(IPCError.connectFailed("/var/run/batterybullet.sock", EWOULDBLOCK)), "EWOULDBLOCK means a daemon is running (no local fallback)")
+        r.expect(BatteryBulletIPCClient.meansDaemonIsRunning(IPCError.connectFailed("/var/run/batterybullet.sock", EACCES)), "EACCES (root socket permission window) means a daemon is running")
+        r.expect(BatteryBulletIPCClient.meansDaemonIsRunning(IPCError.connectFailed("/var/run/batterybullet.sock", EPERM)), "EPERM means a daemon is running")
+        r.expect(BatteryBulletIPCClient.meansDaemonIsRunning(IPCError.connectFailed("/var/run/batterybullet.sock", EINTR)), "EINTR means interrupted connect, not missing daemon")
         r.expect(!BatteryBulletIPCClient.meansDaemonIsRunning(IPCError.connectFailed("/nonexistent.sock", ENOENT)), "A missing socket means no daemon (local fallback allowed)")
         r.expect(!BatteryBulletIPCClient.meansDaemonIsRunning(IPCError.connectFailed("/stale.sock", ECONNREFUSED)), "A refused connection means no daemon (local fallback allowed)")
         r.expect(BatteryBulletIPCServer.isAuthorizedPeer(uid: geteuid()) == true, "Peer auth allows current effective UID")
+
+        // sendWithMetadata accurately flags real socket responses vs slow/busy daemon timeouts.
+        let okMeta = client.sendWithMetadata(.ping, timeout: 1.0)
+        r.expect(okMeta.response.ok && !okMeta.answeredLocally && !okMeta.daemonBusy, "Real daemon response sets answeredLocally=false, daemonBusy=false")
+
+        let slowSockPath = "/tmp/bb-ipc-slow-\(UUID().uuidString.prefix(8)).sock"
+        defer { _ = Darwin.unlink(slowSockPath) }
+        let slowServer = BatteryBulletIPCServer(socketPath: slowSockPath) { _ in
+            usleep(350_000)
+            return DaemonResponse(ok: true, message: "late pong")
+        }
+        do {
+            try slowServer.start()
+            let slowClient = BatteryBulletIPCClient(socketPath: slowSockPath)
+            let slowMeta = slowClient.sendWithMetadata(.ping, timeout: 0.1)
+            r.expect(!slowMeta.response.ok && slowMeta.daemonBusy && !slowMeta.answeredLocally,
+                     "Timed-out daemon reports daemonBusy=true, answeredLocally=false (got msg=\(slowMeta.response.message))")
+            r.expect(slowMeta.response.message.lowercased().contains("busy"), "Timed-out daemon message reports daemon is busy")
+            slowServer.stop()
+        } catch {
+            r.expect(false, "Slow IPC test server failed to start: \(error.localizedDescription)")
+        }
 
         let plistXML = DaemonInstaller.generateLaunchDaemonPlist()
         r.expect(plistXML.contains(BatteryBulletPaths.daemonLabel), "Generated plist contains com.batterybullet.daemon")
         r.expect(plistXML.contains(BatteryBulletPaths.daemonBinaryPath), "Generated plist points to /Library/PrivilegedHelperTools/batterybulletd")
         r.expect(plistXML.contains("<key>RunAtLoad</key>") && plistXML.contains("<key>KeepAlive</key>"), "Generated plist enables RunAtLoad & KeepAlive")
+        r.expect(plistXML.contains("<key>ThrottleInterval</key>") && plistXML.contains("<integer>5</integer>"), "Generated plist sets ThrottleInterval = 5")
 
         // Stop server and verify clean socket removal + unreachable error handling
         server.stop()
@@ -836,6 +864,19 @@ func runDaemonTests() -> BBTestSuiteResult {
         )
         r.expect(fanActive.isSteadyState == false && fanActive.intervalSeconds == 2.0,
                  "Active Cool-Charge fan override keeps daemon at 2s cadence")
+
+        // Pending native charge limit confirmation keeps daemon at 2s active cadence even past 15s IPC window
+        let pendingNative = DaemonTickScheduler.schedule(
+            controlState: .holdingAtLimit,
+            calibrationRunning: false,
+            activeDischargeEnabled: false,
+            fanOverrideActive: false,
+            secondsSinceLastIPC: 120.0,
+            baseInterval: 2.0,
+            hasPendingNativeTarget: true
+        )
+        r.expect(pendingNative.isSteadyState == false && pendingNative.intervalSeconds == 2.0,
+                 "Pending native limit confirmation keeps daemon at 2s active cadence")
 
         // CHLT fast-path skips pmset/nativeLimit.apply when periodic refresh sees matching SMC CHLT
         r.expect(

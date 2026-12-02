@@ -82,9 +82,10 @@ private func enableNoSigPipe(fd: Int32) {
     _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 }
 
-private func writeAll(fd: Int32, data: Data) -> Bool {
-    return data.withUnsafeBytes { rawBuffer -> Bool in
-        guard let base = rawBuffer.baseAddress else { return true }
+/// Writes all bytes to `fd`. Returns `0` on success, or the failing `errno` code.
+private func writeAll(fd: Int32, data: Data) -> Int32 {
+    return data.withUnsafeBytes { rawBuffer -> Int32 in
+        guard let base = rawBuffer.baseAddress else { return 0 }
         var totalWritten = 0
         let totalCount = rawBuffer.count
         while totalWritten < totalCount {
@@ -94,18 +95,19 @@ private func writeAll(fd: Int32, data: Data) -> Bool {
             } else if written < 0 && errno == EINTR {
                 continue
             } else {
-                return false
+                let err = errno
+                return err != 0 ? err : EIO
             }
         }
-        return true
+        return 0
     }
 }
 
-private func readLine(fd: Int32, maxBytes: Int = 1_048_576, deadline: Date) -> Result<Data, Error> {
+private func readLine(fd: Int32, maxBytes: Int = 1_048_576, deadlineUptime: TimeInterval) -> Result<Data, Error> {
     var buffer = Data()
     var chunk = [UInt8](repeating: 0, count: 4096)
     while buffer.count < maxBytes {
-        let remaining = deadline.timeIntervalSinceNow
+        let remaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
         if remaining <= 0 {
             return .failure(IPCError.timeout)
         }
@@ -117,7 +119,8 @@ private func readLine(fd: Int32, maxBytes: Int = 1_048_576, deadline: Date) -> R
             return .failure(IPCError.malformedMessage("poll failed: \(String(cString: strerror(errno)))"))
         }
         if ready == 0 {
-            return .failure(IPCError.timeout)
+            // Re-check monotonic deadline so timeouts longer than 30 s do not expire early.
+            continue
         }
 
         let n = Darwin.recv(fd, &chunk, chunk.count, 0)
@@ -175,11 +178,24 @@ public final class BatteryBulletIPCClient: @unchecked Sendable {
     }
 
     public func send(_ command: DaemonCommand, timeout: TimeInterval = 5.0) -> DaemonResponse {
+        sendWithMetadata(command, timeout: timeout).response
+    }
+
+    /// Sends a command and reports whether the reply came from an in-process local fallback
+    /// or failed because a live daemon was busy / did not answer in time.
+    public func sendWithMetadata(
+        _ command: DaemonCommand,
+        timeout: TimeInterval = 5.0
+    ) -> (response: DaemonResponse, answeredLocally: Bool, daemonBusy: Bool) {
         let payload: Data
         do {
             payload = try IPCJSONCodec.encodeLine(command)
         } catch {
-            return DaemonResponse(ok: false, message: "Failed to encode command: \(error.localizedDescription)")
+            return (
+                DaemonResponse(ok: false, message: "Failed to encode command: \(error.localizedDescription)"),
+                false,
+                false
+            )
         }
 
         let candidates = candidateSocketPaths()
@@ -193,16 +209,32 @@ public final class BatteryBulletIPCClient: @unchecked Sendable {
                 lock.lock()
                 lastConnectedSocketPath = path
                 lock.unlock()
-                return response
+                return (response, false, false)
             case .failure(let error):
                 if Self.meansDaemonIsRunning(error) {
                     daemonIsRunningButDidNotAnswer = true
-                    lastFailureMessage = "The daemon is busy and did not answer in time; the command may still be applied"
+                    if case IPCError.timeout = error {
+                        lastFailureMessage = "The daemon is busy and did not answer in time; the command may still be applied"
+                    } else if case IPCError.connectFailed(_, let code) = error,
+                              code == EAGAIN || code == EWOULDBLOCK {
+                        lastFailureMessage = "The daemon is busy and could not accept the connection in time"
+                    } else {
+                        lastFailureMessage = error.localizedDescription
+                    }
                 } else if !daemonIsRunningButDidNotAnswer {
                     lastFailureMessage = error.localizedDescription
                 }
-                // Continue trying fallback socket path when auto-discovering.
             }
+            // Never try a secondary socket (or local fallback) once a daemon is confirmed running.
+            if daemonIsRunningButDidNotAnswer {
+                break
+            }
+        }
+
+        if !daemonIsRunningButDidNotAnswer {
+            lock.lock()
+            lastConnectedSocketPath = nil
+            lock.unlock()
         }
 
         // A daemon that is running but slow is still in charge of the hardware. Handling the command
@@ -212,10 +244,10 @@ public final class BatteryBulletIPCClient: @unchecked Sendable {
            explicitSocketPath == nil,
            let fallback = Self.localFallback,
            let response = fallback(command) {
-            return response
+            return (response, true, false)
         }
 
-        return DaemonResponse(ok: false, message: lastFailureMessage)
+        return (DaemonResponse(ok: false, message: lastFailureMessage), false, daemonIsRunningButDidNotAnswer)
     }
 
     /// Whether a failed request shows that a daemon is listening on the socket, as opposed to
@@ -226,14 +258,33 @@ public final class BatteryBulletIPCClient: @unchecked Sendable {
         case .timeout, .malformedMessage, .unauthorizedPeer:
             // The socket accepted the connection (or is too swamped to), so something is serving it.
             return true
-        case .connectFailed, .socketPathTooLong, .socketCreationFailed, .bindFailed, .listenFailed:
+        case .connectFailed(_, let code):
+            // On macOS/BSD, non-blocking AF_UNIX connect() to a swamped listen backlog returns
+            // EAGAIN/EWOULDBLOCK; EACCES/EPERM can occur during a root socket permission window;
+            // EINTR means interrupted rather than refused.
+            return code == EAGAIN || code == EWOULDBLOCK || code == EACCES || code == EPERM || code == EINTR
+        case .socketPathTooLong, .socketCreationFailed, .bindFailed, .listenFailed:
             return false
         }
     }
 
+    private static let fallbackLock = NSLock()
+    nonisolated(unsafe) private static var _localFallback: (@Sendable (DaemonCommand) -> DaemonResponse?)?
+
     /// Optional in-process handler used when no daemon is reachable. Set once at launch.
     /// Returning nil means "cannot handle this here", and the normal failure is reported.
-    nonisolated(unsafe) public static var localFallback: (@Sendable (DaemonCommand) -> DaemonResponse?)?
+    public static var localFallback: (@Sendable (DaemonCommand) -> DaemonResponse?)? {
+        get {
+            fallbackLock.lock()
+            defer { fallbackLock.unlock() }
+            return _localFallback
+        }
+        set {
+            fallbackLock.lock()
+            _localFallback = newValue
+            fallbackLock.unlock()
+        }
+    }
 
     private func candidateSocketPaths() -> [String] {
         if let explicit = explicitSocketPath {
@@ -262,38 +313,63 @@ public final class BatteryBulletIPCClient: @unchecked Sendable {
         enableNoSigPipe(fd: fd)
         applySocketTimeouts(fd: fd, timeout: timeout)
 
-        let deadline = Date().addingTimeInterval(max(0.05, timeout))
+        let deadlineUptime = ProcessInfo.processInfo.systemUptime + max(0.05, timeout)
 
-        // Non-blocking connect with poll timeout
+        // Non-blocking connect with monotonic poll timeout & EINTR retry.
         let origFlags = fcntl(fd, F_GETFL, 0)
         if origFlags >= 0 {
             _ = fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
         }
 
         var mutableAddr = addr
-        let connectRC = withUnsafePointer(to: &mutableAddr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.connect(fd, sockPtr, addrLen)
+        var connectRC: Int32 = -1
+        var connectErr: Int32 = 0
+        while true {
+            connectRC = withUnsafePointer(to: &mutableAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.connect(fd, sockPtr, addrLen)
+                }
             }
+            if connectRC == 0 {
+                break
+            }
+            connectErr = errno
+            if connectErr == EINTR {
+                if ProcessInfo.processInfo.systemUptime >= deadlineUptime {
+                    return .failure(IPCError.timeout)
+                }
+                continue
+            }
+            break
         }
 
         if connectRC != 0 {
-            let err = errno
-            if err == EINPROGRESS {
-                let remaining = max(0.01, deadline.timeIntervalSinceNow)
-                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                let ready = Darwin.poll(&pfd, 1, Int32(min(remaining, 30.0) * 1000))
-                if ready <= 0 {
-                    return .failure(ready == 0 ? IPCError.timeout : IPCError.connectFailed(socketPath, errno))
-                }
-                var soError: Int32 = 0
-                var len = socklen_t(MemoryLayout<Int32>.size)
-                _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len)
-                if soError != 0 {
-                    return .failure(IPCError.connectFailed(socketPath, soError))
+            if connectErr == EINPROGRESS {
+                while true {
+                    let remaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
+                    if remaining <= 0 {
+                        return .failure(IPCError.timeout)
+                    }
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let pollMs = max(1, Int32(min(remaining, 30.0) * 1000))
+                    let ready = Darwin.poll(&pfd, 1, pollMs)
+                    if ready < 0 {
+                        if errno == EINTR { continue }
+                        return .failure(IPCError.connectFailed(socketPath, errno))
+                    }
+                    if ready == 0 {
+                        continue
+                    }
+                    var soError: Int32 = 0
+                    var len = socklen_t(MemoryLayout<Int32>.size)
+                    _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len)
+                    if soError != 0 {
+                        return .failure(IPCError.connectFailed(socketPath, soError))
+                    }
+                    break
                 }
             } else {
-                return .failure(IPCError.connectFailed(socketPath, err))
+                return .failure(IPCError.connectFailed(socketPath, connectErr))
             }
         }
 
@@ -302,11 +378,17 @@ public final class BatteryBulletIPCClient: @unchecked Sendable {
             _ = fcntl(fd, F_SETFL, origFlags & ~O_NONBLOCK)
         }
 
-        guard writeAll(fd: fd, data: payload) else {
-            return .failure(IPCError.malformedMessage("Failed to write request to \(socketPath)"))
+        let writeErr = writeAll(fd: fd, data: payload)
+        if writeErr != 0 {
+            if writeErr == EAGAIN || writeErr == EWOULDBLOCK || writeErr == ETIMEDOUT {
+                return .failure(IPCError.timeout)
+            }
+            return .failure(IPCError.malformedMessage(
+                "Failed to write request to \(socketPath): \(String(cString: strerror(writeErr)))"
+            ))
         }
 
-        switch readLine(fd: fd, deadline: deadline) {
+        switch readLine(fd: fd, deadlineUptime: deadlineUptime) {
         case .failure(let err):
             return .failure(err)
         case .success(let responseData):
@@ -332,11 +414,13 @@ public final class BatteryBulletIPCServer: @unchecked Sendable {
     private let stateLock = NSLock()
     private let acceptQueue = DispatchQueue(label: "com.batterybullet.ipc.accept")
     private let clientQueue = DispatchQueue(label: "com.batterybullet.ipc.client", attributes: .concurrent)
+    private let connectionLimiter = DispatchSemaphore(value: 16)
 
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
     private var cancelSemaphore: DispatchSemaphore?
     private var isRunning = false
+    private var isStarting = false
 
     public init(socketPath: String, handler: @escaping @Sendable (DaemonCommand) -> DaemonResponse) {
         self.socketPath = socketPath
@@ -349,11 +433,21 @@ public final class BatteryBulletIPCServer: @unchecked Sendable {
 
     public func start() throws {
         stateLock.lock()
-        if isRunning {
+        if isRunning || isStarting {
             stateLock.unlock()
             return
         }
+        isStarting = true
         stateLock.unlock()
+
+        var startedSuccessfully = false
+        defer {
+            if !startedSuccessfully {
+                stateLock.lock()
+                isStarting = false
+                stateLock.unlock()
+            }
+        }
 
         let parentDir = (socketPath as NSString).deletingLastPathComponent
         if !parentDir.isEmpty {
@@ -399,6 +493,12 @@ public final class BatteryBulletIPCServer: @unchecked Sendable {
             throw IPCError.listenFailed(err)
         }
 
+        // Record bound socket identity so stop() never unlinks a newer daemon's socket.
+        var boundStat = stat()
+        let hasBoundStat = (Darwin.lstat(socketPath, &boundStat) == 0)
+        let boundDev = boundStat.st_dev
+        let boundIno = boundStat.st_ino
+
         // Non-blocking listen FD so accept loop drains cleanly under GCD DispatchSourceRead.
         let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0 {
@@ -415,7 +515,16 @@ public final class BatteryBulletIPCServer: @unchecked Sendable {
 
         source.setCancelHandler {
             Darwin.close(fd)
-            _ = Darwin.unlink(pathToClean)
+            if hasBoundStat {
+                var currentStat = stat()
+                if Darwin.lstat(pathToClean, &currentStat) == 0,
+                   currentStat.st_dev == boundDev,
+                   currentStat.st_ino == boundIno {
+                    _ = Darwin.unlink(pathToClean)
+                }
+            } else {
+                _ = Darwin.unlink(pathToClean)
+            }
             sem.signal()
         }
 
@@ -424,7 +533,9 @@ public final class BatteryBulletIPCServer: @unchecked Sendable {
         self.acceptSource = source
         self.cancelSemaphore = sem
         self.isRunning = true
+        self.isStarting = false
         stateLock.unlock()
+        startedSuccessfully = true
 
         source.resume()
     }
@@ -455,8 +566,20 @@ public final class BatteryBulletIPCServer: @unchecked Sendable {
                     if errno == EINTR { continue }
                     break // EAGAIN / EWOULDBLOCK / EBADF
                 }
+                if connectionLimiter.wait(timeout: .now()) != .success {
+                    enableNoSigPipe(fd: clientFD)
+                    applySocketTimeouts(fd: clientFD, timeout: 0.2)
+                    Self.sendResponse(
+                        DaemonResponse(ok: false, message: "Daemon busy: too many concurrent IPC connections"),
+                        to: clientFD
+                    )
+                    Darwin.close(clientFD)
+                    continue
+                }
                 let commandHandler = self.handler
+                let limiter = self.connectionLimiter
                 clientQueue.async {
+                    defer { limiter.signal() }
                     autoreleasepool {
                         Self.handleClientConnection(clientFD: clientFD, handler: commandHandler)
                     }
@@ -491,8 +614,8 @@ public final class BatteryBulletIPCServer: @unchecked Sendable {
             return
         }
 
-        let deadline = Date().addingTimeInterval(5.0)
-        switch readLine(fd: clientFD, deadline: deadline) {
+        let deadlineUptime = ProcessInfo.processInfo.systemUptime + 5.0
+        switch readLine(fd: clientFD, deadlineUptime: deadlineUptime) {
         case .failure(let error):
             sendResponse(DaemonResponse(ok: false, message: error.localizedDescription), to: clientFD)
         case .success(let lineData):

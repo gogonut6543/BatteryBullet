@@ -8,6 +8,7 @@ private final class FakeLimiter: NativeLimiting, @unchecked Sendable {
     var isSupported = true
     var limit = 100
     var failNext = false
+    var applyCount = 0
     let available = [80, 85, 90, 95, 100]
 
     func currentState() -> NativeLimitState? {
@@ -15,6 +16,7 @@ private final class FakeLimiter: NativeLimiting, @unchecked Sendable {
     }
 
     func apply(target: Int) -> Result<String, HardwareError> {
+        applyCount += 1
         if failNext {
             failNext = false
             return .failure(.writeFailed("macOS did not confirm"))
@@ -77,6 +79,19 @@ func runNativeLimitTests() -> BBTestSuiteResult {
     }
     r.expect(NativeLimitRequestOutcome.pending("x") != NativeLimitRequestOutcome.confirmed("x"), "pending and confirmed outcomes are distinct")
 
+    // Read-only checkConfirmation() must never invoke apply() / write.
+    let appliesBeforeCheck = quickLimiter.applyCount
+    if case .success(.confirmed) = quickLimiter.checkConfirmation(target: 85) {
+        r.expect(quickLimiter.applyCount == appliesBeforeCheck, "checkConfirmation() must be strictly read-only without calling apply()")
+    } else {
+        r.expect(false, "checkConfirmation(85) should confirm when current state is already 85%")
+    }
+    if case .success(.pending) = quickLimiter.checkConfirmation(target: 90) {
+        r.expect(quickLimiter.applyCount == appliesBeforeCheck, "pending checkConfirmation(90) must not call apply()")
+    } else {
+        r.expect(false, "checkConfirmation(90) should report pending when current state is still 85%")
+    }
+
     // MARK: - 2. Reading what macOS registered (`pmset -g battlimit`)
 
     let liveSample = """
@@ -128,6 +143,7 @@ func runNativeLimitTests() -> BBTestSuiteResult {
     r.expect(Limiter.confirmation(wanted: 70, registered: [70], sliderLimit: 80, usedSlider: false) == .enforced, "exact 70 registered -> enforced even though the slider shows 80")
     r.expect(Limiter.confirmation(wanted: 70, registered: [80], sliderLimit: 80, usedSlider: false) == .mismatch, "exact 70 requested but 80 enforced -> not confirmed")
     r.expect(Limiter.confirmation(wanted: 70, registered: [], sliderLimit: 80, usedSlider: false) == .accepted, "exact target on battery waits for a charger")
+    r.expect(Limiter.confirmation(wanted: 70, registered: nil, sliderLimit: 80, usedSlider: false) == .mismatch, "unreadable pmset output must never confirm an exact target")
 
     // MARK: - 3. Engine decision -> one target for macOS
 
@@ -157,8 +173,13 @@ func runNativeLimitTests() -> BBTestSuiteResult {
 
     var calibration = CalibrationState()
     calibration.lowTargetPercent = 20
+    calibration.phase = .dischargingToLow
     r.expect(NativeLimitPlanner.target(decision: decision(state: .calibrating, policy: policy, inhibit: true, disableAdapter: true, calibration: calibration), stateOfCharge: 70) == 20, "calibration drain -> its low target")
+    calibration.phase = .returningToLimit
+    r.expect(NativeLimitPlanner.target(decision: decision(state: .calibrating, policy: policy, inhibit: true, disableAdapter: true, calibration: calibration), stateOfCharge: 92) == 80, "calibration Phase 6 (returningToLimit) -> chargeLimit (80%), not lowTargetPercent (20%)")
+    calibration.phase = .restingAtLow
     r.expect(NativeLimitPlanner.target(decision: decision(state: .calibrating, policy: policy, inhibit: true, calibration: calibration), stateOfCharge: 55) == 55, "calibration rest -> hold the current level")
+    calibration.phase = .chargingToFull
     r.expect(NativeLimitPlanner.target(decision: decision(state: .calibrating, policy: policy, calibration: calibration), stateOfCharge: 55) == 100, "calibration charge -> no limit")
 
     // MARK: - 4. App/CLI control without a daemon
@@ -180,6 +201,7 @@ func runNativeLimitTests() -> BBTestSuiteResult {
 
     let set85 = local.handle(.setLimit(85))
     r.expect(set85?.ok == true && limiter.limit == 85, "setLimit(85) sets the macOS limit")
+    r.expect(set85?.status?.daemonVersion == "2.0.0 (no daemon)", "local status reports v2.0.0 (no daemon), got \(set85?.status?.daemonVersion ?? "nil")")
     r.expect(set85?.status?.activePolicy.chargeLimit == 85 && set85?.status?.activePolicy.isEnabled == true, "status reflects the 85% limit")
     r.expect(set85?.status?.isRunningAsRoot == false, "local status never claims to be the root daemon")
     r.expect(set85?.status?.activePolicy.sailing.enabled == false, "local status does not claim sailing is active")
@@ -193,18 +215,28 @@ func runNativeLimitTests() -> BBTestSuiteResult {
     r.expect(topUp?.ok == true && limiter.limit == 100, "Top-Up lifts the limit")
     r.expect(topUp?.status?.activePolicy.topUpActive == true && topUp?.status?.activePolicy.chargeLimit == 80, "Top-Up status remembers the 80% limit")
 
+    // Failed cancelTopUp must preserve the saved previous limit so a retry still restores it.
+    limiter.failNext = true
+    let failedCancel = local.handle(.cancelTopUp)
+    r.expect(failedCancel?.ok == false && failedCancel?.status?.activePolicy.topUpActive == true && failedCancel?.status?.activePolicy.chargeLimit == 80, "failed cancelTopUp preserves previous limit")
     let cancel = local.handle(.cancelTopUp)
     r.expect(cancel?.ok == true && limiter.limit == 80, "cancelling Top-Up restores the previous limit")
 
     _ = local.handle(.startTopUp)
     telemetryBox.value = BatteryTelemetrySnapshot(stateOfCharge: 100, exactStateOfCharge: 100, isExternalConnected: true, isCharging: false, isFullyCharged: true)
     Thread.sleep(forTimeInterval: 2.1) // let the status cache expire
+    // If finishTopUpIfFull() fails to re-apply the previous limit, it must keep the saved key for retry.
+    limiter.failNext = true
+    let failedFinish = local.handle(.getStatus)
+    r.expect(limiter.limit == 100 && failedFinish?.status?.activePolicy.topUpActive == true, "failed auto-finish preserves previous limit for retry")
+    // Immediately retrying (with cachedState still fresh at 100%) must restore 80% AND invalidate cachedState!
     let afterFull = local.handle(.getStatus)
     r.expect(limiter.limit == 80, "a finished Top-Up puts the limit back, got \(limiter.limit)")
+    r.expect(afterFull?.status?.activePolicy.chargeLimit == 80, "finished Top-Up immediately refreshes cachedState to 80%, got \(String(describing: afterFull?.status?.activePolicy.chargeLimit))")
     r.expect(afterFull?.status?.activePolicy.topUpActive == false, "Top-Up is no longer reported once finished")
 
     let sailing = local.handle(.setSailing(enabled: true, dropPercent: 5))
-    r.expect(sailing?.ok == false && sailing?.message.contains("daemon") == true, "sailing is refused with a reason instead of silently accepted")
+    r.expect(sailing?.ok == false && sailing?.message.contains("daemon") == true && sailing?.message.contains("BatteryBullet Settings -> General") == true, "sailing is refused with updated Settings hint")
     r.expect(local.handle(.startCalibration(lowTargetPercent: 20, holdMinutesAtFull: 60, restMinutesAtLow: 60))?.ok == false, "calibration is refused without the daemon")
     r.expect(local.handle(.setMagSafeLED(.green))?.ok == false, "LED control is refused without the daemon")
 

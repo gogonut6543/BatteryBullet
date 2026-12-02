@@ -44,6 +44,8 @@ public enum DaemonInstaller {
             <true/>
             <key>KeepAlive</key>
             <true/>
+            <key>ThrottleInterval</key>
+            <integer>5</integer>
             <key>ProcessType</key>
             <string>Standard</string>
             <key>StandardOutPath</key>
@@ -156,10 +158,23 @@ public enum DaemonInstaller {
             return .failure(DaemonInstallerError.processLaunchFailed(error.localizedDescription))
         }
 
+        // Drain stdout and stderr concurrently BEFORE waitUntilExit() to prevent pipe-buffer deadlock.
+        final class PipeDataBox: @unchecked Sendable {
+            var data = Data()
+        }
+        let stderrBox = PipeDataBox()
+        let errGroup = DispatchGroup()
+        errGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            stderrBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            errGroup.leave()
+        }
+        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        errGroup.wait()
+        let errData = stderrBox.data
+
         process.waitUntilExit()
 
-        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
         let outStr = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 

@@ -49,9 +49,16 @@ final class DaemonController: @unchecked Sendable {
     /// A native target that has been written but that macOS does not show as enforced yet.
     private var pendingNativeTarget: Int?
     private var pendingNativeSince: Date?
+    /// Last timestamp a write (`request(target:)`) was issued for the pending native target.
+    private var lastNativeWriteAt: Date?
+    /// Set once `pendingNativeTarget` exceeds `nativeConfirmGraceSeconds`, throttling further retries.
+    private var pendingNativeTimedOut: Bool = false
     /// macOS applies an exact target on its own schedule (commonly ten seconds or more), so an
     /// unconfirmed target only counts as a problem after this long.
     private static let nativeConfirmGraceSeconds: TimeInterval = 90
+    /// Minimum interval before re-issuing a write for an already-pending target (avoids resetting
+    /// PowerUIAgent reload debouncing every 2 s).
+    private static let nativePendingRewriteIntervalSeconds: TimeInterval = 30
     private var lastAppliedFanRPM: Int?
     private var lastExternalConnected: Bool?
     private var lastIPCCommandAt: Date = .distantPast
@@ -94,6 +101,7 @@ final class DaemonController: @unchecked Sendable {
         let disEnabled = policy.activeDischargeEnabled
         let fanActive = fanOverrideActive
         let secondsSinceIPC = now.timeIntervalSince(lastIPCCommandAt)
+        let hasPendingNative = (pendingNativeTarget != nil && !pendingNativeTimedOut)
         lock.unlock()
 
         return DaemonTickScheduler.schedule(
@@ -102,7 +110,8 @@ final class DaemonController: @unchecked Sendable {
             activeDischargeEnabled: disEnabled,
             fanOverrideActive: fanActive,
             secondsSinceLastIPC: secondsSinceIPC,
-            baseInterval: baseInterval
+            baseInterval: baseInterval,
+            hasPendingNativeTarget: hasPendingNative
         )
     }
 
@@ -115,6 +124,7 @@ final class DaemonController: @unchecked Sendable {
 
             lock.lock()
             let acChanged = (lastExternalConnected != nil && lastExternalConnected != snapshot.isExternalConnected)
+            let acConnectedTransition = (lastExternalConnected == false && snapshot.isExternalConnected == true)
             lastExternalConnected = snapshot.isExternalConnected
             lock.unlock()
 
@@ -156,7 +166,9 @@ final class DaemonController: @unchecked Sendable {
                 decision: decision,
                 telemetry: snapshot,
                 explicitForce: forceHardwareRefresh,
-                periodicRefresh: periodicRefresh
+                periodicRefresh: periodicRefresh,
+                acConnectedTransition: acConnectedTransition,
+                now: now
             )
             if applied.hasWriteCapability {
                 self.controlState = decision.controlState
@@ -183,9 +195,16 @@ final class DaemonController: @unchecked Sendable {
     /// Handles incoming IPC commands synchronously and triggers an immediate control tick on mutations.
     func handleCommand(_ command: DaemonCommand) -> DaemonResponse {
         autoreleasepool {
-            lock.lock()
-            lastIPCCommandAt = Date()
-            lock.unlock()
+            // Only bump `lastIPCCommandAt` on mutating commands so idle read-only `.ping`/`.getStatus`
+            // polls do not keep the daemon locked out of its 8 s steady-state E-Core cadence.
+            switch command {
+            case .ping, .getStatus:
+                break
+            default:
+                lock.lock()
+                lastIPCCommandAt = Date()
+                lock.unlock()
+            }
             return executeCommand(command)
         }
     }
@@ -408,6 +427,10 @@ final class DaemonController: @unchecked Sendable {
             lastAppliedDisableAdapter = nil
             lastAppliedLED = nil
             lastAppliedNativeTarget = nil
+            pendingNativeTarget = nil
+            pendingNativeSince = nil
+            lastNativeWriteAt = nil
+            pendingNativeTimedOut = false
             lastAppliedFanRPM = nil
             lastFanError = nil
             lastLowPowerError = nil
@@ -419,7 +442,7 @@ final class DaemonController: @unchecked Sendable {
             if shouldRestoreLPM && isRunningAsRoot {
                 _ = lowPowerController.setSystemLowPowerMode(false)
             }
-            let restoreMsg = restoreNormalHardwareCharging()
+            let restoreMsg = restoreNormalHardwareCharging(blockingNativeRestore: false)
             tick(forceHardwareRefresh: true)
             return DaemonResponse(ok: true, message: restoreMsg, status: currentStatus())
         }
@@ -456,6 +479,10 @@ final class DaemonController: @unchecked Sendable {
         lastAppliedDisableAdapter = nil
         lastAppliedLED = nil
         lastAppliedNativeTarget = nil
+        pendingNativeTarget = nil
+        pendingNativeSince = nil
+        lastNativeWriteAt = nil
+        pendingNativeTimedOut = false
         lastAppliedFanRPM = nil
         lock.unlock()
 
@@ -470,15 +497,19 @@ final class DaemonController: @unchecked Sendable {
         // CRITICAL SAFETY: Always restore automatic macOS fan control on shutdown.
         restoreAutoFanForSafety(context: "daemon shutdown")
 
-        if capabilities.chargeInhibitBackend == .nativeLimit {
+        lock.lock()
+        let usesNativeLimit = (capabilities.chargeInhibitBackend == .nativeLimit)
+        lock.unlock()
+
+        if usesNativeLimit {
             // The macOS limit keeps working without us; only lift it when asked to restore.
             if restoreNormalCharging {
-                _ = restoreNormalHardwareCharging()
+                _ = restoreNormalHardwareCharging(blockingNativeRestore: true)
             }
             return
         }
         if restoreNormalCharging {
-            _ = restoreNormalHardwareCharging()
+            _ = restoreNormalHardwareCharging(blockingNativeRestore: true)
         } else {
             // Even when keeping charge limit across daemon restart, always release adapter isolation!
             _ = hardwareController.setAdapterDisabled(false)
@@ -486,7 +517,7 @@ final class DaemonController: @unchecked Sendable {
     }
 
     @discardableResult
-    func restoreNormalHardwareCharging() -> String {
+    func restoreNormalHardwareCharging(blockingNativeRestore: Bool = true) -> String {
         var errors: [String] = []
 
         // Always restore automatic fan control (F0md = 0x00) alongside charging restore.
@@ -498,13 +529,26 @@ final class DaemonController: @unchecked Sendable {
         lock.lock()
         fanOverrideActive = false
         lastAppliedFanRPM = nil
+        let caps = capabilities
         lock.unlock()
 
-        if capabilities.chargeInhibitBackend == .nativeLimit {
-            if case .failure(let e) = hardwareController.nativeLimit.apply(target: 100) {
-                errors.append("macOS limit: \(e.localizedDescription)")
+        if caps.chargeInhibitBackend == .nativeLimit {
+            if blockingNativeRestore {
+                if case .failure(let e) = hardwareController.nativeLimit.apply(target: 100) {
+                    errors.append("macOS limit: \(e.localizedDescription)")
+                }
+            } else {
+                if case .failure(let e) = hardwareController.nativeLimit.request(target: 100) {
+                    errors.append("macOS limit: \(e.localizedDescription)")
+                }
             }
+            lock.lock()
             lastAppliedNativeTarget = nil
+            pendingNativeTarget = nil
+            pendingNativeSince = nil
+            lastNativeWriteAt = nil
+            pendingNativeTimedOut = false
+            lock.unlock()
         } else {
             if case .failure(let e) = hardwareController.setAdapterDisabled(false) {
                 errors.append("adapter: \(e.localizedDescription)")
@@ -515,7 +559,7 @@ final class DaemonController: @unchecked Sendable {
         }
         if case .failure(let e) = hardwareController.setMagSafeLED(.auto, isCharging: false, isHolding: false, isDischarging: false) {
             // MagSafe LED is optional (not all Macs have MagSafe)
-            if capabilities.supportsMagSafeLED {
+            if caps.supportsMagSafeLED {
                 errors.append("led: \(e.localizedDescription)")
             }
         }
@@ -722,7 +766,9 @@ final class DaemonController: @unchecked Sendable {
         decision: ControlDecision,
         telemetry: BatteryTelemetrySnapshot,
         explicitForce: Bool,
-        periodicRefresh: Bool
+        periodicRefresh: Bool,
+        acConnectedTransition: Bool,
+        now: Date
     ) -> (hasWriteCapability: Bool, error: String?) {
         let force = explicitForce || periodicRefresh
         let canInhibit = capabilities.chargeInhibitBackend != .unavailable
@@ -779,50 +825,112 @@ final class DaemonController: @unchecked Sendable {
         }
 
         /// macOS 27 path: hand macOS one target and let it hold it, instead of toggling SMC keys.
-        /// On periodic refresh ticks, check cheap in-process SMC `CHLT` first so we skip spawning
-        /// `pmset -g battlimit` whenever the hardware limit already matches `lastAppliedNativeTarget`.
+        /// While a target is `.pending`, poll read-only via `checkConfirmation(target:)` instead of
+        /// re-writing prefs / posting reload notifications every tick, re-issuing a write only on
+        /// explicit force, AC plug-in, or a 30 s backoff — and throttle polling once the 90 s grace
+        /// period expires.
         func applyNativeTarget() {
             let target = NativeLimitPlanner.target(decision: decision, stateOfCharge: telemetry.stateOfCharge)
-            let currentCHLT: Int? = periodicRefresh
-                ? (telemetry.charger.hardwareChargeLimitPercent ?? hardwareController.readHardwareChargeLimit())
-                : nil
-            guard DaemonTickScheduler.shouldApplyNativeLimit(
-                desiredTarget: target,
-                lastAppliedTarget: lastAppliedNativeTarget,
-                hardwareCHLT: currentCHLT,
-                explicitForce: explicitForce,
-                periodicRefresh: periodicRefresh
-            ) else {
+
+            if let pending = pendingNativeTarget, pending != target {
+                pendingNativeTarget = nil
+                pendingNativeSince = nil
+                lastNativeWriteAt = nil
+                pendingNativeTimedOut = false
+            }
+
+            let isPendingThisTarget = (pendingNativeTarget == target)
+
+            if !isPendingThisTarget {
+                let currentCHLT: Int? = periodicRefresh
+                    ? (telemetry.charger.hardwareChargeLimitPercent ?? hardwareController.readHardwareChargeLimit())
+                    : nil
+                guard DaemonTickScheduler.shouldApplyNativeLimit(
+                    desiredTarget: target,
+                    lastAppliedTarget: lastAppliedNativeTarget,
+                    hardwareCHLT: currentCHLT,
+                    explicitForce: explicitForce || acConnectedTransition,
+                    periodicRefresh: periodicRefresh
+                ) else {
+                    anyWriteSucceeded = true
+                    return
+                }
+            } else if pendingNativeTimedOut && !explicitForce && !periodicRefresh && !acConnectedTransition {
+                // Grace period already expired; stop polling `pmset` every tick until periodic refresh,
+                // AC plug-in, or an explicit command/wake.
                 anyWriteSucceeded = true
+                if firstError == nil {
+                    firstError = self.lastError
+                }
                 return
             }
-            // `request` never waits for macOS: this runs with the engine lock held, so waiting here
-            // would stall every IPC client (and the app's buttons) for seconds at a time.
-            switch hardwareController.nativeLimit.request(target: target) {
+
+            // Decide between read-only confirmation polling vs writing the target.
+            let shouldWrite: Bool
+            if !isPendingThisTarget || explicitForce || acConnectedTransition {
+                shouldWrite = true
+            } else if pendingNativeTimedOut {
+                // On periodic refresh after timeout, check read-only first without notification spam.
+                shouldWrite = false
+            } else if let lastWrite = lastNativeWriteAt {
+                shouldWrite = now.timeIntervalSince(lastWrite) >= Self.nativePendingRewriteIntervalSeconds
+            } else {
+                shouldWrite = true
+            }
+
+            // `request` and `checkConfirmation` never sleep waiting for macOS: this runs with the
+            // engine lock held, so waiting here would stall every IPC client.
+            let outcome: Result<NativeLimitRequestOutcome, HardwareError>
+            if shouldWrite {
+                lastNativeWriteAt = now
+                outcome = hardwareController.nativeLimit.request(target: target)
+            } else {
+                outcome = hardwareController.nativeLimit.checkConfirmation(target: target)
+            }
+
+            switch outcome {
             case .success(.confirmed(let detail)):
-                if lastAppliedNativeTarget != target {
+                if lastAppliedNativeTarget != target || pendingNativeTarget != nil {
                     DaemonLog.info(detail)
                 }
                 lastAppliedNativeTarget = target
                 pendingNativeTarget = nil
                 pendingNativeSince = nil
+                lastNativeWriteAt = nil
+                pendingNativeTimedOut = false
                 anyWriteSucceeded = true
             case .success(.pending(let detail)):
                 // Written, but macOS has not applied it yet. Leave `lastAppliedNativeTarget` unset so
-                // the next tick looks again, and only report a problem after a generous wait.
+                // subsequent ticks poll read-only via `checkConfirmation`, and only report a problem
+                // after the generous grace wait.
                 if pendingNativeTarget != target {
                     pendingNativeTarget = target
-                    pendingNativeSince = Date()
+                    pendingNativeSince = now
+                    pendingNativeTimedOut = false
                     DaemonLog.info("macOS limit \(target)% requested; waiting for macOS to apply it")
+                } else if explicitForce || acConnectedTransition {
+                    pendingNativeTimedOut = false
+                    if pendingNativeSince == nil {
+                        pendingNativeSince = now
+                    }
                 }
                 lastAppliedNativeTarget = nil
                 anyWriteSucceeded = true
                 if let since = pendingNativeSince,
-                   Date().timeIntervalSince(since) >= Self.nativeConfirmGraceSeconds,
-                   firstError == nil {
-                    firstError = detail
+                   now.timeIntervalSince(since) >= Self.nativeConfirmGraceSeconds {
+                    if !pendingNativeTimedOut {
+                        pendingNativeTimedOut = true
+                        DaemonLog.warn("macOS limit \(target)% still unconfirmed after \(Int(Self.nativeConfirmGraceSeconds))s: \(detail)")
+                    }
+                    if firstError == nil {
+                        firstError = detail
+                    }
                 }
             case .failure(let err):
+                pendingNativeTarget = nil
+                pendingNativeSince = nil
+                lastNativeWriteAt = nil
+                pendingNativeTimedOut = false
                 if firstError == nil { firstError = err.localizedDescription }
             }
         }

@@ -41,10 +41,63 @@ final class LowPowerModeController: @unchecked Sendable {
 
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             return .failure(LowPowerModeError.executionFailed(error.localizedDescription))
         }
+
+        // Drain stderr BEFORE waitUntilExit() with a bounded monotonic timeout so a full pipe
+        // buffer or wedged `pmset` process can never deadlock the daemon.
+        let deadline = ProcessInfo.processInfo.systemUptime + 5.0
+        var errData = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var timedOut = false
+
+        withExtendedLifetime(stderrPipe) {
+            let fd = stderrPipe.fileHandleForReading.fileDescriptor
+            while true {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                if remaining <= 0 {
+                    timedOut = true
+                    break
+                }
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let waitMs = max(1, Int32(min(remaining, 1.0) * 1000.0))
+                let ready = Darwin.poll(&pfd, 1, waitMs)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if ready == 0 {
+                    continue
+                }
+                let n = Darwin.read(fd, &buffer, buffer.count)
+                if n > 0 {
+                    errData.append(contentsOf: buffer[0..<n])
+                    if errData.count > 64 * 1024 { break }
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
+
+        if timedOut {
+            Self.terminateAndReap(process)
+            return .failure(LowPowerModeError.executionFailed("pmset lowpowermode timed out"))
+        }
+
+        let exitDeadline = max(deadline, ProcessInfo.processInfo.systemUptime + 1.0)
+        while process.isRunning && ProcessInfo.processInfo.systemUptime < exitDeadline {
+            usleep(10_000)
+        }
+        if process.isRunning {
+            Self.terminateAndReap(process)
+            return .failure(LowPowerModeError.executionFailed("pmset lowpowermode hung on exit"))
+        }
+        process.waitUntilExit()
 
         if process.terminationStatus == 0 {
             lock.lock()
@@ -53,10 +106,23 @@ final class LowPowerModeController: @unchecked Sendable {
             return .success("pmset -a lowpowermode \(flag)")
         }
 
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
         let errText = String(data: errData, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(process.terminationStatus)"
-        return .failure(LowPowerModeError.executionFailed(errText))
+        return .failure(LowPowerModeError.executionFailed(errText.isEmpty ? "exit \(process.terminationStatus)" : errText))
+    }
+
+    private static func terminateAndReap(_ process: Process) {
+        if process.isRunning {
+            process.terminate()
+            let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+            while process.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
+                usleep(20_000)
+            }
+            if process.isRunning {
+                _ = Darwin.kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        process.waitUntilExit()
     }
 }
 

@@ -158,8 +158,8 @@ public final class HardwareTelemetryProvider: @unchecked Sendable {
         connectedDevicesReader.readConnectedDevices()
     }
 
-    public func readSleepForensics() -> SleepForensicsReport {
-        sleepForensicsReader.readSleepForensics()
+    public func readSleepForensics(forceRefresh: Bool = false) -> SleepForensicsReport {
+        sleepForensicsReader.readSleepForensics(forceRefresh: forceRefresh)
     }
 
     public func currentChargerFingerprint(snapshot: BatteryTelemetrySnapshot? = nil) -> ChargerFingerprint? {

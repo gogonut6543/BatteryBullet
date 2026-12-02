@@ -987,7 +987,7 @@ public struct DaemonTickSchedule: Equatable, Sendable {
 
 /// Pure, deterministic scheduler deciding when `batterybulletd` stays at its active cadence (e.g. 2s)
 /// vs. relaxing to E-Core-coalesced steady-state cadence (8s, 1s leeway), and whether a periodic
-/// `.nativeLimit` refresh actually needs to invoke `nativeLimit.apply(target:)` after checking SMC `CHLT`.
+/// `.nativeLimit` refresh actually needs to invoke `nativeLimit.request(target:)` after checking SMC `CHLT`.
 public enum DaemonTickScheduler {
     public static let defaultSteadyIntervalSeconds: TimeInterval = 8.0
     public static let defaultActiveLeewayMs: Int = 200
@@ -1002,12 +1002,13 @@ public enum DaemonTickScheduler {
         secondsSinceLastIPC: TimeInterval,
         baseInterval: TimeInterval = 2.0,
         steadyInterval: TimeInterval = defaultSteadyIntervalSeconds,
-        ipcActiveWindowSeconds: TimeInterval = defaultIPCActiveWindowSeconds
+        ipcActiveWindowSeconds: TimeInterval = defaultIPCActiveWindowSeconds,
+        hasPendingNativeTarget: Bool = false
     ) -> DaemonTickSchedule {
         let clampedBase = min(60.0, max(0.25, baseInterval))
         let isWithinIPCWindow = secondsSinceLastIPC >= 0 && secondsSinceLastIPC < ipcActiveWindowSeconds
 
-        if calibrationRunning || activeDischargeEnabled || fanOverrideActive || isWithinIPCWindow {
+        if calibrationRunning || activeDischargeEnabled || fanOverrideActive || isWithinIPCWindow || hasPendingNativeTarget {
             return DaemonTickSchedule(
                 intervalSeconds: clampedBase,
                 leewayMilliseconds: defaultActiveLeewayMs,
@@ -1032,7 +1033,7 @@ public enum DaemonTickScheduler {
         }
     }
 
-    /// Returns `true` ONLY when `nativeLimit.apply(target:)` actually needs to run.
+    /// Returns `true` ONLY when `nativeLimit.request(target:)` actually needs to run.
     /// During periodic refresh ticks, if cheap in-process SMC `CHLT` already matches `target`
     /// (or `target == 100` with `CHLT` absent/100), skips spawning `pmset -g battlimit`.
     public static func shouldApplyNativeLimit(

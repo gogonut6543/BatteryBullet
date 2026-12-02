@@ -228,6 +228,86 @@ func runHardwareTests() -> BBTestSuiteResult {
     _ = agingReader.readSleepForensics()
     r.expect(sleepProbe.logReads == 6, "A log older than maxLogAge must be re-read even without a sleep cycle, got \(sleepProbe.logReads) reads")
 
+    // 2c-iii. SleepForensicsReader cache invalidation on short sleep, failure preservation & single-flight coalescing.
+    do {
+        final class RobustSleepProbe: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _reads = 0
+            private var _failNextLog = false
+            private var _delayLogMs: UInt32 = 0
+            private var _stamp: SleepForensicsReader.PowerCycleStamp? = .init(sleepMicros: 1000, wakeMicros: 2000)
+
+            var reads: Int { lock.lock(); defer { lock.unlock() }; return _reads }
+            func setFailNextLog(_ fail: Bool) { lock.lock(); _failNextLog = fail; lock.unlock() }
+            func setDelayLogMs(_ ms: UInt32) { lock.lock(); _delayLogMs = ms; lock.unlock() }
+            func setStamp(_ s: SleepForensicsReader.PowerCycleStamp?) { lock.lock(); _stamp = s; lock.unlock() }
+            func currentStamp() -> SleepForensicsReader.PowerCycleStamp? { lock.lock(); defer { lock.unlock() }; return _stamp }
+
+            func readLog(returning text: String) -> String? {
+                lock.lock()
+                _reads += 1
+                let shouldFail = _failNextLog
+                let delayMs = _delayLogMs
+                lock.unlock()
+                if delayMs > 0 { Thread.sleep(forTimeInterval: TimeInterval(delayMs) / 1000.0) }
+                return shouldFail ? nil : text
+            }
+        }
+
+        // Dynamic timestamps within the last 48h so sessions actually parse against Date().
+        let nowForLog = Date()
+        let recentSleepStr = isoFmt.string(from: nowForLog.addingTimeInterval(-3600 * 3))
+        let recentWakeStr = isoFmt.string(from: nowForLog.addingTimeInterval(-3600 * 1))
+        let recentLog = """
+        \(recentSleepStr) Sleep               \tEntering Sleep state due to 'Clamshell Sleep':TCPKeepAlive=active Using Batt (Charge:84%) 7200 secs
+        \(recentWakeStr) Wake                \tWake from Deep Idle [CDNVA] : due to lid/UserActivity Assertion Using BATT (Charge:82%)
+        """
+
+        // Short sleep (< cacheTTL) must immediately invalidate cachedReport when PowerCycleStamp changes.
+        let pShort = RobustSleepProbe()
+        let shortReader = SleepForensicsReader(
+            cacheTTL: 300.0,
+            maxLogAge: 3600.0,
+            readSleepLog: { pShort.readLog(returning: recentLog) },
+            readAssertions: { syntheticAssertions },
+            readPowerCycleStamp: { pShort.currentStamp() }
+        )
+        let firstShort = shortReader.readSleepForensics()
+        _ = shortReader.readSleepForensics()
+        r.expect(pShort.reads == 1 && firstShort.sessions.count == 1, "Within cacheTTL with same stamp, cachedReport avoids re-reading log (reads=\(pShort.reads), sessions=\(firstShort.sessions.count))")
+        pShort.setStamp(.init(sleepMicros: 5000, wakeMicros: 6000))
+        _ = shortReader.readSleepForensics()
+        r.expect(pShort.reads == 2, "Short sleep (< cacheTTL) with new PowerCycleStamp must immediately invalidate cachedReport (got \(pShort.reads))")
+
+        // Transient pmset -g log failure must preserve prior cached sessions and must NOT poison cachedReport.
+        pShort.setStamp(.init(sleepMicros: 7000, wakeMicros: 8000))
+        pShort.setFailNextLog(true)
+        let failedReport = shortReader.readSleepForensics()
+        r.expect(pShort.reads == 3, "New stamp triggers log read attempt")
+        r.expect(failedReport.sessions.count == 1, "Transient log failure must preserve prior cached sleep sessions, got \(failedReport.sessions.count)")
+        r.expect(failedReport.activeAssertions.count == 2, "Assertions still parsed during transient log failure")
+        // Because the failure was NOT cached in cachedReport, the very next call retries even within cacheTTL.
+        pShort.setFailNextLog(false)
+        let recoveredReport = shortReader.readSleepForensics()
+        r.expect(pShort.reads == 4, "Transient log failure must not poison cachedReport; next call retries immediately (got \(pShort.reads))")
+        r.expect(recoveredReport.sessions.count == 1 && recoveredReport.activeAssertions.count == 2, "Recovered report returns fresh sessions and assertions")
+
+        // Concurrent cold calls must coalesce via single-flight refreshLock instead of spawning duplicate pmset runs.
+        let pConcurrent = RobustSleepProbe()
+        pConcurrent.setDelayLogMs(40)
+        let concurrentReader = SleepForensicsReader(
+            cacheTTL: 300.0,
+            maxLogAge: 3600.0,
+            readSleepLog: { pConcurrent.readLog(returning: recentLog) },
+            readAssertions: { syntheticAssertions },
+            readPowerCycleStamp: { pConcurrent.currentStamp() }
+        )
+        DispatchQueue.concurrentPerform(iterations: 4) { _ in
+            _ = concurrentReader.readSleepForensics()
+        }
+        r.expect(pConcurrent.reads == 1, "4 concurrent cold calls must coalesce to 1 sleep log read, got \(pConcurrent.reads)")
+    }
+
     // 2d. SMCFanController safety clamping & float32 encoding (100% read-only)
     r.expect(SMCFanController.clampTargetRPM(500, minRPM: 2317, maxRPM: 6550) == 2317, "Fan clamp must enforce minRPM floor")
     r.expect(SMCFanController.clampTargetRPM(9999, minRPM: 2317, maxRPM: 6550) == 6550, "Fan clamp must enforce maxRPM ceiling")

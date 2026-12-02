@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import BatteryBulletCore
 
 /// Parses `pmset -g log` (sleep / dark-wake / wake history) and `pmset -g assertions`
@@ -18,6 +19,9 @@ public final class SleepForensicsReader: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    /// Serializes cache-miss refreshes so concurrent callers coalesce instead of spawning
+    /// duplicate `pmset -g log` subprocesses or overwriting newer post-wake caches.
+    private let refreshLock = NSLock()
     private let cacheTTL: TimeInterval
     private let maxLogAge: TimeInterval
     private let readSleepLog: @Sendable () -> String?
@@ -25,17 +29,21 @@ public final class SleepForensicsReader: @unchecked Sendable {
     private let readPowerCycleStamp: @Sendable () -> PowerCycleStamp?
 
     private var cachedReport: SleepForensicsReport?
-    private var lastFetch: Date?
+    private var cachedReportStamp: PowerCycleStamp?
+    private var lastFetchUptime: TimeInterval?
 
     // `pmset -g log` prints weeks of history: about 15 MB and over 2 s of CPU in the pmset
     // process per run. Its sleep/wake lines cannot change while the Mac stays awake, so the
     // filtered lines are kept and only re-read after a sleep cycle (or `maxLogAge` as a backstop).
     private var cachedLogText: String?
     private var cachedLogStamp: PowerCycleStamp?
-    private var cachedLogReadAt: Date?
+    private var cachedLogReadUptime: TimeInterval?
+
+    private static let logSubprocessTimeoutSeconds: TimeInterval = 10.0
+    private static let assertionsSubprocessTimeoutSeconds: TimeInterval = 5.0
 
     public init(
-        cacheTTL: TimeInterval = 180.0,
+        cacheTTL: TimeInterval = 60.0,
         maxLogAge: TimeInterval = 3600.0,
         readSleepLog: (@Sendable () -> String?)? = nil,
         readAssertions: (@Sendable () -> String?)? = nil,
@@ -48,45 +56,88 @@ public final class SleepForensicsReader: @unchecked Sendable {
         self.readPowerCycleStamp = readPowerCycleStamp ?? { Self.currentPowerCycleStamp() }
     }
 
-    public func readSleepForensics(forceRefresh: Bool = false) -> SleepForensicsReport {
-        lock.lock()
-        if !forceRefresh, let cached = cachedReport, let last = lastFetch, Date().timeIntervalSince(last) < cacheTTL {
-            lock.unlock()
-            return cached
+    private func validCachedReportLocked(
+        currentStamp: PowerCycleStamp?,
+        uptimeNow: TimeInterval
+    ) -> SleepForensicsReport? {
+        guard let cached = cachedReport,
+              let lastUptime = lastFetchUptime,
+              let cachedStamp = cachedReportStamp,
+              let currentStamp,
+              currentStamp == cachedStamp else {
+            return nil
         }
-        lock.unlock()
+        let elapsed = uptimeNow - lastUptime
+        guard elapsed >= 0, elapsed < cacheTTL else { return nil }
+        return cached
+    }
+
+    public func readSleepForensics(forceRefresh: Bool = false) -> SleepForensicsReport {
+        if !forceRefresh {
+            let quickStamp = readPowerCycleStamp()
+            let quickUptime = ProcessInfo.processInfo.systemUptime
+            lock.lock()
+            if let cached = validCachedReportLocked(currentStamp: quickStamp, uptimeNow: quickUptime) {
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+        }
+
+        // Single-flight refresh: serialize misses so concurrent callers coalesce onto the fresh
+        // report instead of running parallel `pmset -g log` processes or racing cache write-backs.
+        refreshLock.lock()
+        defer { refreshLock.unlock() }
 
         return autoreleasepool {
             let now = Date()
+            let uptimeNow = ProcessInfo.processInfo.systemUptime
 
             // Read the stamp BEFORE the log, so a sleep that happens mid-read forces a re-read next time.
             let stamp = readPowerCycleStamp()
+
             lock.lock()
+            if !forceRefresh, let cached = validCachedReportLocked(currentStamp: stamp, uptimeNow: uptimeNow) {
+                lock.unlock()
+                return cached
+            }
+
             var reusableLog: String? = nil
             if !forceRefresh,
                let text = cachedLogText,
                let cachedStamp = cachedLogStamp,
-               let readAt = cachedLogReadAt,
-               let stamp, stamp == cachedStamp,
-               now.timeIntervalSince(readAt) < maxLogAge {
-                reusableLog = text
+               let readUptime = cachedLogReadUptime,
+               let stamp, stamp == cachedStamp {
+                let logAge = uptimeNow - readUptime
+                if logAge >= 0, logAge < maxLogAge {
+                    reusableLog = text
+                }
             }
+            let priorLogText = cachedLogText
             lock.unlock()
 
             let logText: String
+            let logReadSucceeded: Bool
             if let reusableLog {
                 logText = reusableLog
+                logReadSucceeded = true
             } else if let fresh = readSleepLog() {
                 logText = fresh
+                logReadSucceeded = true
                 lock.lock()
                 cachedLogText = fresh
                 cachedLogStamp = stamp
-                cachedLogReadAt = now
+                cachedLogReadUptime = uptimeNow
                 lock.unlock()
             } else {
-                logText = ""
+                // Transient `pmset -g log` failure: preserve prior cached log lines for this return
+                // value, and do not poison `cachedReport` with a failure-derived result.
+                logText = priorLogText ?? ""
+                logReadSucceeded = false
             }
-            let assertionsText = readAssertions() ?? ""
+
+            let assertionsOpt = readAssertions()
+            let assertionsText = assertionsOpt ?? ""
 
             // The 24h/48h windows slide with `now`, so the rollups are recomputed on every refresh
             // even when the log text itself is reused.
@@ -102,10 +153,13 @@ public final class SleepForensicsReader: @unchecked Sendable {
                 generatedAt: now
             )
 
-            lock.lock()
-            cachedReport = report
-            lastFetch = now
-            lock.unlock()
+            if logReadSucceeded && assertionsOpt != nil {
+                lock.lock()
+                cachedReport = report
+                cachedReportStamp = stamp
+                lastFetchUptime = uptimeNow
+                lock.unlock()
+            }
             return report
         }
     }
@@ -390,9 +444,13 @@ public final class SleepForensicsReader: @unchecked Sendable {
         return out
     }
 
-    /// Streams `pmset -g log` in 32 KB chunks, keeping ONLY the trailing `maxMatchingLines`
-    /// Sleep/DarkWake/Wake lines in a bounded ring buffer so multi-week logs (10-40 MB) never spike heap.
-    private static func streamFilteredSleepLog(maxMatchingLines: Int) -> String? {
+    /// Streams `pmset -g log` in 32 KB chunks with a bounded wall-clock timeout, keeping ONLY the
+    /// trailing `maxMatchingLines` Sleep/DarkWake/Wake lines in a bounded ring buffer so multi-week
+    /// logs (10-40 MB) never spike heap or wedge the caller if `powerd` stalls.
+    private static func streamFilteredSleepLog(
+        maxMatchingLines: Int,
+        timeout: TimeInterval = logSubprocessTimeoutSeconds
+    ) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         process.arguments = ["-g", "log"]
@@ -410,8 +468,8 @@ public final class SleepForensicsReader: @unchecked Sendable {
             return nil
         }
 
-        let handle = pipe.fileHandleForReading
         let chunkSize = 32 * 1024
+        var readBuffer = [UInt8](repeating: 0, count: chunkSize)
         var remainder = Data()
         var ring = [String]()
         ring.reserveCapacity(min(maxMatchingLines, 512))
@@ -429,37 +487,72 @@ public final class SleepForensicsReader: @unchecked Sendable {
         }
 
         let newlineByte: UInt8 = 0x0A
-        while true {
-            var eof = false
-            autoreleasepool {
-                let chunk = handle.readData(ofLength: chunkSize)
-                if chunk.isEmpty {
-                    eof = true
-                    return
+        let deadline = ProcessInfo.processInfo.systemUptime + max(1.0, timeout)
+        var timedOut = false
+
+        withExtendedLifetime(pipe) {
+            let fd = pipe.fileHandleForReading.fileDescriptor
+            while true {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                if remaining <= 0 {
+                    timedOut = true
+                    break
                 }
-                remainder.append(chunk)
-                var searchStart = remainder.startIndex
-                while let nlIndex = remainder[searchStart...].firstIndex(of: newlineByte) {
-                    if nlIndex > searchStart {
-                        consumeLineBytes(remainder[searchStart..<nlIndex])
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let pollMs = max(1, Int32(min(remaining, 1.0) * 1000.0))
+                let ready = Darwin.poll(&pfd, 1, pollMs)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if ready == 0 {
+                    continue
+                }
+
+                var eof = false
+                var readFailed = false
+                autoreleasepool {
+                    let n = Darwin.read(fd, &readBuffer, chunkSize)
+                    if n == 0 {
+                        eof = true
+                        return
                     }
-                    searchStart = remainder.index(after: nlIndex)
+                    if n < 0 {
+                        if errno == EINTR { return }
+                        readFailed = true
+                        return
+                    }
+                    remainder.append(contentsOf: readBuffer[0..<n])
+                    var searchStart = remainder.startIndex
+                    while let nlIndex = remainder[searchStart...].firstIndex(of: newlineByte) {
+                        if nlIndex > searchStart {
+                            consumeLineBytes(remainder[searchStart..<nlIndex])
+                        }
+                        searchStart = remainder.index(after: nlIndex)
+                    }
+                    if searchStart > remainder.startIndex {
+                        remainder.removeSubrange(remainder.startIndex..<searchStart)
+                    }
+                    // Guard against pathological ultra-long non-newline lines
+                    if remainder.count > 256 * 1024 {
+                        remainder.removeAll(keepingCapacity: false)
+                    }
                 }
-                if searchStart > remainder.startIndex {
-                    remainder.removeSubrange(remainder.startIndex..<searchStart)
-                }
-                // Guard against pathological ultra-long non-newline lines
-                if remainder.count > 256 * 1024 {
-                    remainder.removeAll(keepingCapacity: false)
-                }
+                if eof || readFailed { break }
             }
-            if eof { break }
+        }
+
+        if timedOut {
+            terminateAndReap(process)
+            return nil
         }
         if !remainder.isEmpty {
             consumeLineBytes(remainder)
         }
 
-        process.waitUntilExit()
+        guard waitForExit(process, deadline: max(deadline, ProcessInfo.processInfo.systemUptime + 1.0)) else {
+            return nil
+        }
         guard process.terminationStatus == 0 else { return nil }
         if ring.count > maxMatchingLines {
             ring.removeFirst(ring.count - maxMatchingLines)
@@ -480,7 +573,10 @@ public final class SleepForensicsReader: @unchecked Sendable {
         return PowerCycleStamp(sleepMicros: sleep, wakeMicros: wake)
     }
 
-    private static func runPmset(_ args: [String]) -> String? {
+    private static func runPmset(
+        _ args: [String],
+        timeout: TimeInterval = assertionsSubprocessTimeoutSeconds
+    ) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         process.arguments = args
@@ -498,9 +594,77 @@ public final class SleepForensicsReader: @unchecked Sendable {
             return nil
         }
 
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        let deadline = ProcessInfo.processInfo.systemUptime + max(1.0, timeout)
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var timedOut = false
+
+        withExtendedLifetime(pipe) {
+            let fd = pipe.fileHandleForReading.fileDescriptor
+            while true {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                if remaining <= 0 {
+                    timedOut = true
+                    break
+                }
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let pollMs = max(1, Int32(min(remaining, 1.0) * 1000.0))
+                let ready = Darwin.poll(&pfd, 1, pollMs)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if ready == 0 {
+                    continue
+                }
+                let n = Darwin.read(fd, &buffer, buffer.count)
+                if n > 0 {
+                    data.append(contentsOf: buffer[0..<n])
+                    if data.count > 2 * 1024 * 1024 { break }
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
+
+        if timedOut {
+            terminateAndReap(process)
+            return nil
+        }
+        guard waitForExit(process, deadline: max(deadline, ProcessInfo.processInfo.systemUptime + 1.0)) else {
+            return nil
+        }
         guard process.terminationStatus == 0 else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+
+    private static func waitForExit(_ process: Process, deadline: TimeInterval) -> Bool {
+        while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+            usleep(10_000)
+        }
+        if process.isRunning {
+            terminateAndReap(process)
+            return false
+        }
+        process.waitUntilExit()
+        return true
+    }
+
+    private static func terminateAndReap(_ process: Process) {
+        if process.isRunning {
+            process.terminate()
+            let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+            while process.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
+                usleep(20_000)
+            }
+            if process.isRunning {
+                _ = Darwin.kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        process.waitUntilExit()
     }
 }

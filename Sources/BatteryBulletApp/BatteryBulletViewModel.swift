@@ -120,6 +120,7 @@ private struct PollConfigSnapshot: Sendable {
     var profiles: [AutomationProfile] = []
     var isDemoMode: Bool = false
     var isSystemSleeping: Bool = false
+    var commandEpoch: Int = 0
 
     var hasAnyVisibleSurface: Bool {
         isPopoverVisible || isDashboardVisible || isHUDVisible
@@ -130,9 +131,11 @@ private struct BackgroundPollResult: Sendable {
     var hasRealHardware: Bool
     var snapshot: BatteryTelemetrySnapshot
     var daemonReachable: Bool
+    var answeredLocally: Bool
     var daemonInstalled: Bool?
     var activeSocketPath: String?
     var daemonStatus: DaemonStatus?
+    var commandEpoch: Int
     var powerRails: PowerRailBreakdown?
     var topEnergyApps: [AppEnergyUsage]?
     var sleepForensics: SleepForensicsReport?
@@ -226,6 +229,21 @@ private final class TelemetryPollWorker: @unchecked Sendable {
         let copy = sharedConfig
         stateLock.unlock()
         return copy
+    }
+
+    func setCommandEpoch(_ epoch: Int) {
+        stateLock.lock()
+        if epoch > sharedConfig.commandEpoch {
+            sharedConfig.commandEpoch = epoch
+        }
+        stateLock.unlock()
+    }
+
+    func readCommandEpoch() -> Int {
+        stateLock.lock()
+        let epoch = sharedConfig.commandEpoch
+        stateLock.unlock()
+        return epoch
     }
 
     func resetDashboardTabTimers() {
@@ -349,10 +367,15 @@ private final class TelemetryPollWorker: @unchecked Sendable {
             lastObservedExternalConnected = liveSnap.isExternalConnected
             lastObservedAdapterWatts = liveSnap.adapter.ratedWatts
 
-            // 2. Query daemon (or macOS 27 native local fallback) over fast Unix socket
-            let reachable = ipcClient.isDaemonReachable()
-            let socketPath = ipcClient.activeSocketPath
-            let statusResp = ipcClient.send(.getStatus, timeout: 1.2)
+            // 2. Query daemon (or macOS 27 native local fallback) in one Unix-socket round-trip.
+            // Stamp the command epoch BEFORE `.getStatus` so any command issued while this poll
+            // runs prevents stale status or auto-switch decisions from overwriting the user's choice.
+            let pollCommandEpoch = readCommandEpoch()
+            let ipcResult = ipcClient.sendWithMetadata(.getStatus, timeout: 1.2)
+            let statusResp = ipcResult.response
+            let answeredLocally = ipcResult.answeredLocally
+            let reachable = statusResp.ok || ipcResult.daemonBusy
+            let socketPath = answeredLocally ? nil : ipcClient.activeSocketPath
             let resolvedDaemonStatus: DaemonStatus? = statusResp.ok ? statusResp.status : nil
 
             let effectivePolicy = resolvedDaemonStatus?.activePolicy ?? cfg.policy
@@ -402,7 +425,7 @@ private final class TelemetryPollWorker: @unchecked Sendable {
             var newSleepForensics: SleepForensicsReport? = nil
             if hasRealHardware && isPowerTabVisible && (forceDeep || now.timeIntervalSince(lastSleepForensicsAt) >= 120.0) {
                 lastSleepForensicsAt = now
-                newSleepForensics = telemetryProvider.readSleepForensics()
+                newSleepForensics = telemetryProvider.readSleepForensics(forceRefresh: forceDeep)
             }
 
             var newDevices: [ConnectedDeviceBattery]? = nil
@@ -568,9 +591,11 @@ private final class TelemetryPollWorker: @unchecked Sendable {
                 hasRealHardware: hasRealHardware,
                 snapshot: liveSnap,
                 daemonReachable: reachable,
+                answeredLocally: answeredLocally,
                 daemonInstalled: daemonInstalledUpdate,
                 activeSocketPath: socketPath,
                 daemonStatus: resolvedDaemonStatus,
+                commandEpoch: pollCommandEpoch,
                 powerRails: newRails,
                 topEnergyApps: newTopApps,
                 sleepForensics: newSleepForensics,
@@ -608,6 +633,10 @@ public final class BatteryBulletViewModel {
     public var snapshot: BatteryTelemetrySnapshot = BatteryTelemetrySnapshot()
     public var daemonStatus: DaemonStatus = DaemonStatus()
     public var isDaemonReachable: Bool = false
+    /// True when charge control is currently served in-process via macOS's built-in limiter (no daemon socket).
+    public var isUsingLocalFallback: Bool = false
+    /// True only when connected to a live `batterybulletd` Unix socket (not in-process local fallback).
+    public var isDaemonSocketConnected: Bool { isDaemonReachable && !isUsingLocalFallback }
     public var isDaemonInstalled: Bool = DaemonInstaller.isInstalled()
     public var activeSocketPath: String? = nil
 
@@ -671,6 +700,9 @@ public final class BatteryBulletViewModel {
     }
     public var selectedTab: DashboardTab = .power {
         didSet {
+            if oldValue != selectedTab && selectedTab == .power && isDashboardVisible {
+                hydrateLiveSeriesFromIdleBuffer()
+            }
             syncSharedPollConfig()
             if oldValue != selectedTab && isDashboardVisible {
                 triggerTabScopedRefresh()
@@ -850,9 +882,7 @@ public final class BatteryBulletViewModel {
 
         if visible && !wasVisible {
             // Hydrate live oscilloscope from compact idle ring buffer before fresh tick arrives
-            if !idleSeriesBuffer.isEmpty && liveSeries.count < idleSeriesBuffer.count {
-                liveSeries = idleSeriesBuffer
-            }
+            hydrateLiveSeriesFromIdleBuffer()
             dispatchPoll(forceDeep: false, tabTrigger: true, bypassChangeGate: true)
         } else if !visible && wasVisible {
             releaseTransientDashboardMemory()
@@ -1073,6 +1103,7 @@ public final class BatteryBulletViewModel {
         let profs = profiles
         let demo = isDemoMode
         let sleeping = isSystemSleeping
+        let cmdEpoch = latestCommandID
 
         worker.updateConfig { cfg in
             cfg.isPopoverVisible = popover
@@ -1089,10 +1120,37 @@ public final class BatteryBulletViewModel {
             cfg.profiles = profs
             cfg.isDemoMode = demo
             cfg.isSystemSleeping = sleeping
+            if cmdEpoch > cfg.commandEpoch {
+                cfg.commandEpoch = cmdEpoch
+            }
         }
     }
 
     // MARK: - Equatable Change-Gated UI Application on @MainActor
+
+    private func applyDaemonStatusFields(_ status: DaemonStatus) {
+        if !Self.daemonStatusesVisuallyEqual(self.daemonStatus, status) {
+            self.daemonStatus = status
+        }
+        if self.policy != status.activePolicy {
+            self.policy = status.activePolicy
+        }
+        if self.calibration != status.calibration {
+            self.calibration = status.calibration
+        }
+        if self.fanControl != status.fanControl {
+            self.fanControl = status.fanControl
+        }
+        if self.fanOverrideActive != status.fanOverrideActive {
+            self.fanOverrideActive = status.fanOverrideActive
+        }
+        if self.lowPowerPolicy != status.lowPowerPolicy {
+            self.lowPowerPolicy = status.lowPowerPolicy
+        }
+        if self.lowPowerModeActive != status.lowPowerModeActive {
+            self.lowPowerModeActive = status.lowPowerModeActive
+        }
+    }
 
     private func applyBackgroundPollResult(_ res: BackgroundPollResult) {
         if res.hasRealHardware {
@@ -1115,38 +1173,27 @@ public final class BatteryBulletViewModel {
         if let installed = res.daemonInstalled, self.isDaemonInstalled != installed {
             self.isDaemonInstalled = installed
         }
-        if self.isDaemonReachable != res.daemonReachable {
-            self.isDaemonReachable = res.daemonReachable
-        }
-        if self.activeSocketPath != res.activeSocketPath {
-            self.activeSocketPath = res.activeSocketPath
+
+        // Ignore stale daemon state & auto-switch decisions if a command is in flight OR was
+        // issued after this poll captured its pre-`.getStatus` epoch.
+        let pollPredatesCommand = (commandsInFlight > 0) || (res.commandEpoch < latestCommandID)
+
+        if !pollPredatesCommand {
+            if self.isDaemonReachable != res.daemonReachable {
+                self.isDaemonReachable = res.daemonReachable
+            }
+            if self.isUsingLocalFallback != res.answeredLocally {
+                self.isUsingLocalFallback = res.answeredLocally
+            }
+            if self.activeSocketPath != res.activeSocketPath {
+                self.activeSocketPath = res.activeSocketPath
+            }
         }
 
-        if res.daemonStatus != nil, commandsInFlight > 0 {
-            // A command the user just issued is still on its way and this poll may predate it.
-            // Leave what they chose on screen; the command's own reply carries the new state.
+        if pollPredatesCommand {
+            // A command was issued during or after this poll started; leave the newer choice on screen.
         } else if let status = res.daemonStatus {
-            if !Self.daemonStatusesVisuallyEqual(self.daemonStatus, status) {
-                self.daemonStatus = status
-            }
-            if self.policy != status.activePolicy {
-                self.policy = status.activePolicy
-            }
-            if self.calibration != status.calibration {
-                self.calibration = status.calibration
-            }
-            if self.fanControl != status.fanControl {
-                self.fanControl = status.fanControl
-            }
-            if self.fanOverrideActive != status.fanOverrideActive {
-                self.fanOverrideActive = status.fanOverrideActive
-            }
-            if self.lowPowerPolicy != status.lowPowerPolicy {
-                self.lowPowerPolicy = status.lowPowerPolicy
-            }
-            if self.lowPowerModeActive != status.lowPowerModeActive {
-                self.lowPowerModeActive = status.lowPowerModeActive
-            }
+            applyDaemonStatusFields(status)
         } else {
             var localStatus = daemonStatus
             localStatus.isConnectedToHardware = res.hasRealHardware
@@ -1195,7 +1242,7 @@ public final class BatteryBulletViewModel {
         if let reloadedProfiles = res.reloadedProfiles, self.profiles != reloadedProfiles {
             self.profiles = reloadedProfiles
         }
-        if let decision = res.autoSwitchDecision {
+        if let decision = res.autoSwitchDecision, !pollPredatesCommand {
             if self.activeAutomationMatch != decision.match {
                 self.activeAutomationMatch = decision.match
             }
@@ -1673,52 +1720,96 @@ public final class BatteryBulletViewModel {
         commandsInFlight += 1
         latestCommandID += 1
         let commandID = latestCommandID
+        worker.setCommandEpoch(commandID)
         let client = ipcClient
         commandQueue.async { [weak self] in
-            let response = client.send(command, timeout: 8.0)
-            let reachable = response.ok ? client.isDaemonReachable() : false
+            let result = client.sendWithMetadata(command, timeout: 8.0)
             Task { @MainActor [weak self] in
-                self?.finishDaemonCommand(response, label: label, commandID: commandID, reachable: reachable)
+                self?.finishDaemonCommand(
+                    result.response,
+                    label: label,
+                    commandID: commandID,
+                    answeredLocally: result.answeredLocally,
+                    daemonBusy: result.daemonBusy
+                )
             }
         }
         syncSharedPollConfig()
     }
 
-    private func finishDaemonCommand(_ response: DaemonResponse, label: String, commandID: Int, reachable: Bool) {
+    private func finishDaemonCommand(
+        _ response: DaemonResponse,
+        label: String,
+        commandID: Int,
+        answeredLocally: Bool,
+        daemonBusy: Bool
+    ) {
         commandsInFlight = max(0, commandsInFlight - 1)
         // When a newer command is already on its way, its reply carries the state that matters.
         // Applying this older one would briefly show a value the user has already moved past.
+        // Still surface errors so a failed earlier toggle/action is never silently swallowed.
         guard commandID == latestCommandID else {
+            if !response.ok {
+                let errMsg = response.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                showToast(
+                    errMsg.isEmpty ? "\(label) failed" : errMsg,
+                    isError: true,
+                    showsInstallAction: !isDaemonInstalled && !daemonBusy
+                )
+            }
             syncSharedPollConfig()
             return
         }
 
         if response.ok {
             if let status = response.status {
-                if !Self.daemonStatusesVisuallyEqual(self.daemonStatus, status) {
-                    self.daemonStatus = status
-                }
-                if self.policy != status.activePolicy { self.policy = status.activePolicy }
-                if self.calibration != status.calibration { self.calibration = status.calibration }
-                if self.fanControl != status.fanControl { self.fanControl = status.fanControl }
-                if self.fanOverrideActive != status.fanOverrideActive { self.fanOverrideActive = status.fanOverrideActive }
-                if self.lowPowerPolicy != status.lowPowerPolicy { self.lowPowerPolicy = status.lowPowerPolicy }
-                if self.lowPowerModeActive != status.lowPowerModeActive { self.lowPowerModeActive = status.lowPowerModeActive }
+                applyDaemonStatusFields(status)
             }
-            if self.isDaemonReachable != reachable { self.isDaemonReachable = reachable }
-            let answeredLocally = response.status?.isRunningAsRoot == false
+            if self.isUsingLocalFallback != answeredLocally {
+                self.isUsingLocalFallback = answeredLocally
+            }
+            if !self.isDaemonReachable {
+                self.isDaemonReachable = true
+            }
             showToast(answeredLocally && !response.message.isEmpty ? response.message : label, isError: false)
         } else if let status = response.status {
-            self.daemonStatus = status
-            self.policy = status.activePolicy
+            applyDaemonStatusFields(status)
+            if self.isUsingLocalFallback != answeredLocally {
+                self.isUsingLocalFallback = answeredLocally
+            }
+            if !self.isDaemonReachable {
+                self.isDaemonReachable = true
+            }
             self.isDaemonInstalled = DaemonInstaller.isInstalled()
-            showToast(response.message, isError: true, showsInstallAction: !isDaemonInstalled)
+            let errMsg = response.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            showToast(errMsg.isEmpty ? "\(label) failed" : errMsg, isError: true, showsInstallAction: !isDaemonInstalled)
+        } else if daemonBusy {
+            if self.isUsingLocalFallback {
+                self.isUsingLocalFallback = false
+            }
+            if !self.isDaemonReachable {
+                self.isDaemonReachable = true
+            }
+            let detail = response.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = detail.isEmpty
+                ? "The daemon is busy and did not answer in time; the command may still be applied"
+                : detail
+            showToast(msg, isError: true, showsInstallAction: false)
         } else {
             self.isDaemonReachable = false
+            self.isUsingLocalFallback = false
             self.isDaemonInstalled = DaemonInstaller.isInstalled()
-            let msg = isDaemonInstalled
-                ? "\(label) queued — daemon not responding"
-                : "\(label) saved locally — install privileged daemon to enforce SMC"
+            let detail = response.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg: String
+            if isDaemonInstalled {
+                msg = detail.isEmpty
+                    ? "\(label) failed — daemon is not responding"
+                    : "\(label) failed — \(detail)"
+            } else {
+                msg = detail.isEmpty
+                    ? "\(label) requires the privileged daemon"
+                    : "\(label) — \(detail)"
+            }
             showToast(msg, isError: true, showsInstallAction: !isDaemonInstalled)
         }
         syncSharedPollConfig()
@@ -1767,6 +1858,7 @@ public final class BatteryBulletViewModel {
             case .success(let info):
                 self.isDaemonInstalled = false
                 self.isDaemonReachable = false
+                self.isUsingLocalFallback = false
                 self.showToast(info.isEmpty ? "Privileged daemon removed" : info, isError: false)
                 self.refreshNow(forceDeep: true)
             case .failure(let err):
@@ -1925,6 +2017,22 @@ public final class BatteryBulletViewModel {
     }
 
     // MARK: - Live Series Management
+
+    private func hydrateLiveSeriesFromIdleBuffer() {
+        guard !idleSeriesBuffer.isEmpty else { return }
+        if liveSeries.isEmpty {
+            liveSeries = idleSeriesBuffer
+            return
+        }
+        let lastIdx = liveSeries.last?.index ?? -1
+        let newer = idleSeriesBuffer.filter { $0.index > lastIdx }
+        if !newer.isEmpty {
+            liveSeries.append(contentsOf: newer)
+            if liveSeries.count > 120 {
+                liveSeries.removeFirst(liveSeries.count - 120)
+            }
+        }
+    }
 
     private func appendLivePoint(from snap: BatteryTelemetrySnapshot) {
         sampleCounter += 1
@@ -2103,6 +2211,7 @@ public final class BatteryBulletViewModel {
             lowPowerModeActive: self.lowPowerModeActive
         )
         self.isDaemonReachable = isDemoMode
+        self.isUsingLocalFallback = false
         self.isDaemonInstalled = isDemoMode || DaemonInstaller.isInstalled()
         self.activeSocketPath = isDemoMode ? BatteryBulletPaths.privilegedSocketPath : nil
 
