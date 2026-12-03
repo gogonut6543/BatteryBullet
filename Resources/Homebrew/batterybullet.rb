@@ -2,9 +2,7 @@
 # Modern Homebrew requires Casks to be installed from a tap rather than a local file path.
 cask "batterybullet" do
   version "2.0.0"
-  # Replace :no_check with the DMG sha256 printed by Scripts/release.sh (dist/SHA256SUMS.txt)
-  # once the GitHub Release asset is published.
-  sha256 :no_check
+  sha256 "5e37872a39fe29abd81699e78cf4a0fe1892838a41c5c0c646988951562a53f4"
 
   url "https://github.com/gogonut6543/BatteryBullet/releases/download/v#{version}/BatteryBullet-v#{version}-arm64.dmg",
       verified: "github.com/gogonut6543/BatteryBullet/"
