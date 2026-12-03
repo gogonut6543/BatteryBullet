@@ -14,7 +14,7 @@ concurrency:
 jobs:
   build-and-test:
     name: Build & Verify (macOS arm64)
-    runs-on: macos-15
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
