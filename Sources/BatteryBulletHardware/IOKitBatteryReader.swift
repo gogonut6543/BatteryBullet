@@ -277,26 +277,32 @@ public final class IOKitBatteryReader: @unchecked Sendable {
         }()
         let viBatteryWatts = batteryVoltageV * batteryCurrentA
 
-        let inputVoltageV = iokit.telemetryVoltageInVolts > 0.1
-            ? iokit.telemetryVoltageInVolts
-            : (iokit.isExternalConnected ? iokit.adapter.negotiatedVoltageVolts : 0.0)
-        let inputCurrentA = iokit.telemetryCurrentInAmps
+        let inputVoltageV: Double = {
+            guard iokit.isExternalConnected else { return 0.0 }
+            if iokit.telemetryVoltageInVolts > 0.1 {
+                return iokit.telemetryVoltageInVolts
+            }
+            return iokit.adapter.negotiatedVoltageVolts
+        }()
+        let inputCurrentA = iokit.isExternalConnected ? iokit.telemetryCurrentInAmps : 0.0
 
-        // Wall Input Watts: prefer PowerTelemetryData.SystemPowerIn, fallback to SMC PDTR, then V_in * I_in
-        let wallWatts: Double = {
+        // Wall Input Watts: strictly 0 when unplugged (never surface stale PowerTelemetryData.SystemPowerIn);
+        // otherwise prefer PowerTelemetryData.SystemPowerIn, fallback to SMC PDTR, then V_in * I_in.
+        var wallWatts: Double = {
+            guard iokit.isExternalConnected else { return 0.0 }
             if let pIn = iokit.telemetrySystemPowerInWatts, pIn > 0.05 {
                 return pIn
             }
             if let pdtr = smc.dcInWatts, pdtr > 0.05 {
                 return pdtr
             }
-            if iokit.isExternalConnected && inputVoltageV > 0.1 && inputCurrentA > 0.01 {
+            if inputVoltageV > 0.1 && inputCurrentA > 0.01 {
                 return inputVoltageV * inputCurrentA
             }
             return 0.0
         }()
 
-        // System Load Watts: prefer PowerTelemetryData.SystemLoad, fallback to SMC PSTR, then V*I balance
+        // System Load Watts: prefer PowerTelemetryData.SystemLoad, fallback to SMC PSTR, then V*I balance.
         let prelimSystemLoadW: Double? = {
             if let telLoad = iokit.telemetrySystemLoadWatts, telLoad > 0.1 {
                 return telLoad
@@ -308,20 +314,26 @@ public final class IOKitBatteryReader: @unchecked Sendable {
         }()
 
         // Battery Power Watts (+ charging, - discharging):
-        // PowerTelemetryData.BatteryPower can briefly lag behind SystemPowerIn/InstantAmperage during
-        // transitions (e.g. showing a stale negative drain while wall power just ramped up to charge).
-        // Cross-check sign and magnitude against real-time V*I and power conservation (Wall - SysLoad).
+        // PowerTelemetryData.BatteryPower can lag 15-30s behind InstantAmperage (V*I) during
+        // transitions (charging ramp-up, charge stop/hold, or unplug). Cross-check sign and
+        // magnitude against real-time V*I, IsCharging, and power conservation (Wall - SysLoad).
+        var telBatOverriddenToZero = false
         let batteryWatts: Double = {
             let inferredChargeDelta = prelimSystemLoadW.map { wallWatts - $0 }
             if let telBat = iokit.telemetryBatteryPowerWatts {
                 let signContradictsVI = abs(viBatteryWatts) > 0.25 && ((telBat < -0.1 && viBatteryWatts > 0.25) || (telBat > 0.1 && viBatteryWatts < -0.25))
-                let staleNegativeWhileCharging = (iokit.isCharging || (inferredChargeDelta ?? 0) > 3.0) && telBat < -0.1
+                let staleNegativeWhileCharging = iokit.isExternalConnected && (iokit.isCharging || (inferredChargeDelta ?? 0) > 3.0) && telBat < -0.1
+                let stalePositiveWhileNotCharging = !iokit.isCharging && abs(viBatteryWatts) <= 0.25 && telBat > 1.0
                 if signContradictsVI {
                     return viBatteryWatts
                 }
                 if staleNegativeWhileCharging {
                     if viBatteryWatts > 0.25 { return viBatteryWatts }
                     if let delta = inferredChargeDelta, delta > 0.5 { return delta }
+                }
+                if stalePositiveWhileNotCharging {
+                    telBatOverriddenToZero = true
+                    return viBatteryWatts
                 }
                 if abs(telBat) > 0.05 {
                     return telBat
@@ -340,8 +352,52 @@ public final class IOKitBatteryReader: @unchecked Sendable {
             return 0.0
         }()
 
-        // System Load Watts: finalize with conservation fallback if neither telemetry nor PSTR was present
-        let systemLoadWatts: Double = prelimSystemLoadW ?? max(0.0, wallWatts - batteryWatts)
+        // System Load Watts: finalize with conservation fallback if neither telemetry nor PSTR was present.
+        var systemLoadWatts: Double = prelimSystemLoadW ?? max(0.0, wallWatts - batteryWatts)
+
+        // Energy conservation reconciliation on AC during PowerTelemetryData lag windows:
+        // PowerTelemetryData updates every ~15-30s while InstantAmperage (V*I) and SMC PDTR/PSTR
+        // are real-time. Leave steady-state readings (charging, holding, discharging, hybrid boost) untouched.
+        if iokit.isExternalConnected {
+            let pdtr = smc.dcInWatts.flatMap { $0 > 0.05 ? $0 : nil }
+            let pstr = smc.systemTotalWatts.flatMap { $0 > 0.1 ? $0 : nil }
+
+            // Charging ramp-up lag: live V*I jumped positive while PowerTelemetryData.SystemPowerIn lagged.
+            if batteryWatts > 0.5 && wallWatts + 2.0 < systemLoadWatts + batteryWatts {
+                if let pdtr {
+                    let currentMatchesPdtr = pdtr >= systemLoadWatts + batteryWatts - 2.0
+                    let pstrMatchesPdtr: Bool = {
+                        guard let pstr else { return false }
+                        let gap = pdtr - (pstr + batteryWatts)
+                        return gap >= -2.0 && gap <= max(10.0, pdtr * 0.15)
+                    }()
+
+                    if let pstr, pstrMatchesPdtr,
+                       (!currentMatchesPdtr || (pdtr >= pstr + batteryWatts && abs(pdtr - (pstr + batteryWatts)) < abs(pdtr - (systemLoadWatts + batteryWatts)))) {
+                        systemLoadWatts = pstr
+                        wallWatts = pdtr
+                    } else if currentMatchesPdtr {
+                        wallWatts = pdtr
+                        if prelimSystemLoadW == nil {
+                            systemLoadWatts = max(0.0, wallWatts - batteryWatts)
+                        }
+                    } else {
+                        wallWatts = systemLoadWatts + batteryWatts
+                    }
+                } else {
+                    wallWatts = systemLoadWatts + batteryWatts
+                }
+            }
+            // Charge-stop / taper lag: battery settled near 0W while SystemPowerIn still reflects prior charging draw.
+            else if batteryWatts >= -0.25 && batteryWatts <= 0.25 && wallWatts > systemLoadWatts + 5.0 {
+                if let pdtr,
+                   abs(pdtr - systemLoadWatts) + 2.0 < abs(wallWatts - systemLoadWatts) {
+                    wallWatts = pdtr
+                } else if telBatOverriddenToZero {
+                    wallWatts = systemLoadWatts
+                }
+            }
+        }
 
         return PowerFlowMetrics(
             wallInputWatts: round2(max(0.0, wallWatts)),

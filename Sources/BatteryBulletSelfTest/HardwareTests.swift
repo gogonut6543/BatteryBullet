@@ -53,6 +53,203 @@ func runHardwareTests() -> BBTestSuiteResult {
         "kIOReturnNotPrivileged should format as 0xe00002c1"
     )
 
+    // 1b. Power Flow Fusion & Energy Conservation (PowerTelemetryData lag transitions)
+    do {
+        func makeIOKit(
+            isExternalConnected: Bool,
+            isCharging: Bool,
+            sysPowerIn: Double?,
+            sysLoad: Double?,
+            telBat: Double?,
+            batVoltage: Double = 12.5,
+            batCurrent: Double = 0.0,
+            voltageIn: Double = 20.0,
+            currentIn: Double = 0.0
+        ) -> IOKitBatteryReading {
+            IOKitBatteryReading(
+                stateOfCharge: 65,
+                exactStateOfCharge: 65.0,
+                isExternalConnected: isExternalConnected,
+                isCharging: isCharging,
+                isFullyCharged: false,
+                timeRemainingMinutes: nil,
+                timeToFullMinutes: isCharging ? 45 : nil,
+                capacity: CapacityMetrics(),
+                adapter: AdapterPDMetrics(
+                    isConnected: isExternalConnected,
+                    description: isExternalConnected ? "pd charger" : "Disconnected",
+                    ratedWatts: isExternalConnected ? 100 : 0,
+                    negotiatedVoltageVolts: isExternalConnected ? 20.0 : 0.0,
+                    negotiatedCurrentAmps: isExternalConnected ? 5.0 : 0.0
+                ),
+                telemetrySystemPowerInWatts: sysPowerIn,
+                telemetrySystemLoadWatts: sysLoad,
+                telemetryBatteryPowerWatts: telBat,
+                telemetryAdapterLossWatts: 0.0,
+                telemetryVoltageInVolts: voltageIn,
+                telemetryCurrentInAmps: currentIn,
+                batteryVoltageVolts: batVoltage,
+                batteryCurrentAmps: batCurrent,
+                packVoltageMillivolts: Int((batVoltage * 1000.0).rounded()),
+                iokitTemperatureC: 30.0,
+                notChargingReasonRaw: 0,
+                slowChargingReasonRaw: 0,
+                iokitCellMillivolts: [4167, 4167, 4166]
+            )
+        }
+
+        // Case 1a: Live-hardware charging ramp-up lag WITHOUT SMC PDTR:
+        // Stale SystemPowerIn=9.6W, SystemLoad=9.6W, telBat=0W, live V*I=+56.2W (12.5V * 4.496A).
+        let rampNoSMC = IOKitBatteryReader.fusePowerFlow(
+            iokit: makeIOKit(
+                isExternalConnected: true,
+                isCharging: true,
+                sysPowerIn: 9.6,
+                sysLoad: 9.6,
+                telBat: 0.0,
+                batVoltage: 12.5,
+                batCurrent: 4.496
+            ),
+            smc: SMCSensorSnapshot()
+        )
+        r.expect(abs(rampNoSMC.batteryPowerWatts - 56.2) < 0.05, "Ramp-up lag (no SMC) battery should be +56.2W, got \(rampNoSMC.batteryPowerWatts)")
+        r.expect(abs(rampNoSMC.systemLoadWatts - 9.6) < 0.05, "Ramp-up lag (no SMC) load should remain 9.6W, got \(rampNoSMC.systemLoadWatts)")
+        r.expect(rampNoSMC.wallInputWatts >= rampNoSMC.systemLoadWatts + rampNoSMC.batteryPowerWatts - 0.01, "Ramp-up lag (no SMC) must satisfy wall >= load + bat, got \(rampNoSMC)")
+        r.expect(abs(rampNoSMC.wallInputWatts - 65.8) < 0.05, "Ramp-up lag (no SMC) reconciled wall expected 65.8W, got \(rampNoSMC.wallInputWatts)")
+        r.expect(rampNoSMC.flowMode == .charging, "Ramp-up lag (no SMC) should report .charging, got \(rampNoSMC.flowMode)")
+
+        // Case 1b: Charging ramp-up lag WITH live SMC PDTR (68.4W) -> prefer live PDTR.
+        let rampWithPDTR = IOKitBatteryReader.fusePowerFlow(
+            iokit: makeIOKit(
+                isExternalConnected: true,
+                isCharging: true,
+                sysPowerIn: 9.6,
+                sysLoad: 9.6,
+                telBat: 0.0,
+                batVoltage: 12.5,
+                batCurrent: 4.496
+            ),
+            smc: SMCSensorSnapshot(dcInWatts: 68.4)
+        )
+        r.expect(abs(rampWithPDTR.wallInputWatts - 68.4) < 0.05, "Ramp-up lag with live PDTR should prefer 68.4W, got \(rampWithPDTR.wallInputWatts)")
+        r.expect(rampWithPDTR.wallInputWatts >= rampWithPDTR.systemLoadWatts + rampWithPDTR.batteryPowerWatts - 0.01, "Ramp-up lag with PDTR must satisfy wall >= load + bat, got \(rampWithPDTR)")
+
+        // Case 1c: Charging ramp-up lag WITH live SMC PDTR + consistent live SMC PSTR.
+        let rampWithPDTRAndPSTR = IOKitBatteryReader.fusePowerFlow(
+            iokit: makeIOKit(
+                isExternalConnected: true,
+                isCharging: true,
+                sysPowerIn: 9.6,
+                sysLoad: 9.6,
+                telBat: 0.0,
+                batVoltage: 12.5,
+                batCurrent: 4.496
+            ),
+            smc: SMCSensorSnapshot(dcInWatts: 68.4, systemTotalWatts: 10.6)
+        )
+        r.expect(abs(rampWithPDTRAndPSTR.wallInputWatts - 68.4) < 0.05, "Ramp-up lag with PDTR+PSTR should use PDTR 68.4W, got \(rampWithPDTRAndPSTR.wallInputWatts)")
+        r.expect(abs(rampWithPDTRAndPSTR.systemLoadWatts - 10.6) < 0.05, "Ramp-up lag with consistent PSTR should use PSTR 10.6W, got \(rampWithPDTRAndPSTR.systemLoadWatts)")
+        r.expect(rampWithPDTRAndPSTR.wallInputWatts >= rampWithPDTRAndPSTR.systemLoadWatts + rampWithPDTRAndPSTR.batteryPowerWatts - 0.01, "Ramp-up lag with PDTR+PSTR must satisfy wall >= load + bat, got \(rampWithPDTRAndPSTR)")
+
+        // Case 2: Unplugged (isExternalConnected = false) with stale SystemPowerIn = 61W -> wall must be 0.
+        let unpluggedStale = IOKitBatteryReader.fusePowerFlow(
+            iokit: makeIOKit(
+                isExternalConnected: false,
+                isCharging: false,
+                sysPowerIn: 61.0,
+                sysLoad: 14.5,
+                telBat: -14.5,
+                batVoltage: 12.5,
+                batCurrent: -1.16,
+                voltageIn: 20.0,
+                currentIn: 3.05
+            ),
+            smc: SMCSensorSnapshot(dcInWatts: 61.0)
+        )
+        r.expect(unpluggedStale.wallInputWatts == 0.0, "Unplugged with stale SystemPowerIn=61W must report wallInputWatts==0, got \(unpluggedStale.wallInputWatts)")
+        r.expect(unpluggedStale.inputVoltageVolts == 0.0 && unpluggedStale.inputCurrentAmps == 0.0, "Unplugged input voltage/current must be 0")
+        r.expect(abs(unpluggedStale.batteryPowerWatts - (-14.5)) < 0.05, "Unplugged battery power should be -14.5W, got \(unpluggedStale.batteryPowerWatts)")
+        r.expect(unpluggedStale.flowMode == .onBattery, "Unplugged flowMode must be .onBattery, got \(unpluggedStale.flowMode)")
+
+        // Case 3a: Just stopped charging (isCharging=false, V*I=0, stale telBat=+50W, stale SystemPowerIn=61W,
+        // SystemLoad=11W, live smc.dcInWatts=11.5W) -> battery=0W, wall matches ~11.5W.
+        let stopWithPDTR = IOKitBatteryReader.fusePowerFlow(
+            iokit: makeIOKit(
+                isExternalConnected: true,
+                isCharging: false,
+                sysPowerIn: 61.0,
+                sysLoad: 11.0,
+                telBat: 50.0,
+                batVoltage: 12.6,
+                batCurrent: 0.0
+            ),
+            smc: SMCSensorSnapshot(dcInWatts: 11.5)
+        )
+        r.expect(stopWithPDTR.batteryPowerWatts == 0.0, "Charge-stop lag should clear stale +50W telBat to 0W, got \(stopWithPDTR.batteryPowerWatts)")
+        r.expect(abs(stopWithPDTR.wallInputWatts - 11.5) < 0.05, "Charge-stop lag with live PDTR should prefer 11.5W, got \(stopWithPDTR.wallInputWatts)")
+        r.expect(stopWithPDTR.flowMode == .directWallBypass, "Charge-stop lag should report .directWallBypass, got \(stopWithPDTR.flowMode)")
+
+        // Case 3b: Just stopped charging WITHOUT SMC PDTR -> reconcile wall to SystemLoad (11.0W).
+        let stopNoSMC = IOKitBatteryReader.fusePowerFlow(
+            iokit: makeIOKit(
+                isExternalConnected: true,
+                isCharging: false,
+                sysPowerIn: 61.0,
+                sysLoad: 11.0,
+                telBat: 50.0,
+                batVoltage: 12.6,
+                batCurrent: 0.0
+            ),
+            smc: SMCSensorSnapshot()
+        )
+        r.expect(stopNoSMC.batteryPowerWatts == 0.0, "Charge-stop lag (no SMC) should report 0W battery, got \(stopNoSMC.batteryPowerWatts)")
+        r.expect(abs(stopNoSMC.wallInputWatts - 11.0) < 0.05, "Charge-stop lag (no SMC) should reconcile wall to SystemLoad 11.0W, got \(stopNoSMC.wallInputWatts)")
+
+        // Case 4: Steady-state readings (charging, wall-bypass hold, hybrid boost) stay untouched.
+        let steadyCharging = IOKitBatteryReader.fusePowerFlow(
+            iokit: makeIOKit(
+                isExternalConnected: true,
+                isCharging: true,
+                sysPowerIn: 65.35,
+                sysLoad: 13.0,
+                telBat: 52.35,
+                batVoltage: 12.69,
+                batCurrent: 4.125
+            ),
+            smc: SMCSensorSnapshot(dcInWatts: 67.1, systemTotalWatts: 14.0)
+        )
+        r.expect(abs(steadyCharging.wallInputWatts - 65.35) < 0.01 && abs(steadyCharging.systemLoadWatts - 13.0) < 0.01 && abs(steadyCharging.batteryPowerWatts - 52.35) < 0.01, "Steady-state charging should remain untouched: \(steadyCharging)")
+
+        let steadyHold = IOKitBatteryReader.fusePowerFlow(
+            iokit: makeIOKit(
+                isExternalConnected: true,
+                isCharging: false,
+                sysPowerIn: 11.2,
+                sysLoad: 10.8,
+                telBat: 0.0,
+                batVoltage: 12.6,
+                batCurrent: 0.0
+            ),
+            smc: SMCSensorSnapshot(dcInWatts: 11.4, systemTotalWatts: 10.9)
+        )
+        r.expect(abs(steadyHold.wallInputWatts - 11.2) < 0.01 && abs(steadyHold.systemLoadWatts - 10.8) < 0.01 && steadyHold.batteryPowerWatts == 0.0, "Steady-state wall bypass should remain untouched: \(steadyHold)")
+
+        let hybridBoost = IOKitBatteryReader.fusePowerFlow(
+            iokit: makeIOKit(
+                isExternalConnected: true,
+                isCharging: false,
+                sysPowerIn: 60.0,
+                sysLoad: 85.0,
+                telBat: -25.0,
+                batVoltage: 12.5,
+                batCurrent: -2.0
+            ),
+            smc: SMCSensorSnapshot(dcInWatts: 60.0, systemTotalWatts: 85.0)
+        )
+        r.expect(abs(hybridBoost.wallInputWatts - 60.0) < 0.01 && abs(hybridBoost.systemLoadWatts - 85.0) < 0.01 && abs(hybridBoost.batteryPowerWatts - (-25.0)) < 0.01, "Hybrid boost (battery-assist) should remain untouched: \(hybridBoost)")
+        r.expect(hybridBoost.flowMode == .hybridBoost, "Hybrid boost should report .hybridBoost, got \(hybridBoost.flowMode)")
+    }
+
     // =========================================================================
     // 2. v2.0 Pure Unit Tests (IOReport, Devices, Sleep Forensics, Fan, Charger)
     // =========================================================================
